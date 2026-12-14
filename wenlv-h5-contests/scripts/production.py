@@ -9,15 +9,20 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 LIMITS = dict(visual=25, interaction=25, culture=20, stability=20, delivery=10)
 LEASE = 7200
 IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+# Closing a separate header reader can release SQLite's process-wide POSIX
+# locks. Keep these checks and connections together within this process.
+QUEUE_LOCK = threading.Lock()
+MISSING = "制作库未初始化或原库缺失，请先核查原环境"
 
 
 def require(test, text):
@@ -119,33 +124,127 @@ def snapshot(source, dest=None):
     return rows
 
 
-@contextmanager
-def database(root):
-    info = root.stat()
+def queue_root(path):
+    require(nonempty(os.fspath(path)), "制作目录不能为空")
+    try:
+        root = Path(path).expanduser().absolute()
+        require(".." not in root.parts and not root.is_symlink(), "制作目录异常")
+        return root.resolve()
+    except RuntimeError as exc:
+        raise ValueError("无法解析制作目录，请核查路径和链接") from exc
+
+
+def queue_path(root):
+    info = directory(root).lstat()
     require(not hasattr(os,"getuid") or (info.st_uid == os.getuid() and info.st_mode & 0o077 == 0),
             "请用本人独占的目录，权限 0700")
-    db = root / "production.sqlite3"
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        path = Path(str(db) + suffix)
-        if os.path.lexists(path):
-            with file_reader(path):
-                pass
-    cx = sqlite3.connect(str(db), timeout=30, isolation_level=None)
-    cx.row_factory = sqlite3.Row
+    return root / "production.sqlite3"
+
+
+def initialize(root, *, confirmed_new=False):
+    """Publish a complete new database without ever replacing an existing one."""
+    require(confirmed_new is True, "首次建库须核实全新环境并指定 --confirmed-new")
+    root = directory(root, create=True)
+    db = queue_path(root)
+    occupied = "制作目录非空或已有制作库，请核查原环境，禁止重复初始化"
+    require(not any(root.iterdir()), occupied)
+    # Reserve the same name across processes. A crash leaves a visible trace
+    # for inspection instead of an apparently empty production queue.
+    staging = root / ".production-init"
     try:
-        cx.execute("BEGIN IMMEDIATE")
-        cx.execute("CREATE TABLE IF NOT EXISTS control (id INTEGER PRIMARY KEY, stopped INTEGER)")
-        cx.execute("INSERT OR IGNORE INTO control VALUES(1,0)")
-        cx.execute("""CREATE TABLE IF NOT EXISTS orders (
-            id TEXT PRIMARY KEY, event TEXT UNIQUE NOT NULL, brief BLOB NOT NULL,
-            state TEXT NOT NULL, lease TEXT, until INTEGER, created INTEGER, updated INTEGER)""")
-        cx.execute("""CREATE TABLE IF NOT EXISTS versions (
-            job TEXT, number INTEGER, folder TEXT, manifest BLOB, passed INTEGER,
-            delivered INTEGER, accepted INTEGER, reason TEXT, PRIMARY KEY(job,number))""")
-        yield cx
-        cx.commit()
+        staging.touch(mode=0o600, exist_ok=False)
+    except FileExistsError as exc:
+        raise ValueError(occupied) from exc
+    original = staging.lstat()
+    try:
+        require(set(root.iterdir()) == {staging}, occupied)
+        with closing(sqlite3.connect(staging.as_uri() + "?mode=rw", uri=True,
+                                     isolation_level=None)) as cx:
+            cx.execute("BEGIN IMMEDIATE")
+            cx.execute("CREATE TABLE control (id INTEGER PRIMARY KEY, stopped INTEGER)")
+            cx.execute("INSERT INTO control VALUES(1,0)")
+            cx.execute("""CREATE TABLE orders (
+                id TEXT PRIMARY KEY, event TEXT UNIQUE NOT NULL, brief BLOB NOT NULL,
+                state TEXT NOT NULL, lease TEXT, until INTEGER, created INTEGER, updated INTEGER)""")
+            cx.execute("""CREATE TABLE versions (
+                job TEXT, number INTEGER, folder TEXT, manifest BLOB, passed INTEGER,
+                delivered INTEGER, accepted INTEGER, reason TEXT, PRIMARY KEY(job,number))""")
+            cx.commit()
+        require(set(root.iterdir()) == {staging} and os.path.samestat(original, staging.lstat()),
+                occupied)
+        # link() is atomic and, unlike replace(), refuses a concurrent winner.
+        os.link(staging, db)
     finally:
-        cx.close()
+        if os.path.lexists(staging) and os.path.samestat(original, staging.lstat()):
+            staging.unlink()
+    state = probe(root)
+    require(state["initialized"] and os.path.samestat(original, db.lstat()),
+            "初始化后制作库已更换或缺失，请核查原环境")
+    return state
+
+
+def probe(path):
+    """Inspect the original queue without opening a writer or creating a directory."""
+    root = queue_root(path)
+    location = digest(os.fsencode(root))
+    missing = dict(initialized=False, stopped=None, in_flight=None, location_sha256=location)
+    try:
+        db = queue_path(root)
+    except FileNotFoundError:
+        return dict(missing, reason="directory_missing")
+    try:
+        info = db.lstat()
+    except FileNotFoundError:
+        return dict(missing, reason="database_missing")
+    with database(root) as cx:
+        stopped = cx.execute("SELECT stopped FROM control WHERE id=1").fetchone()[0]
+        total, pending = cx.execute(
+            "SELECT count(*), count(CASE WHEN state IS NOT 'accepted' THEN 1 END) FROM orders"
+        ).fetchone()
+        require(os.path.samestat(info, db.lstat()), "制作库已更换，请核查原任务")
+        return dict(initialized=True, stopped=bool(stopped), in_flight=bool(pending),
+                    order_count=total, location_sha256=location,
+                    local_db_id=digest(encoded([location, info.st_dev, info.st_ino])))
+
+
+@contextmanager
+def database(root, *, write=False):
+    """Open an existing, intact queue. Neither mode may create or repair a queue."""
+    try:
+        db = queue_path(root)
+        expected = db.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError(MISSING) from exc
+    # SQLite may create shared-memory files when a WAL database is opened read-only.
+    # The production queue uses rollback journals. Never ignore a pending recovery.
+    with QUEUE_LOCK, file_reader(db) as stream:
+        info = os.fstat(stream.fileno())
+        require(os.path.samestat(expected, info), "制作库已更换，请核查原任务")
+        header = stream.read(20)
+        require(header[:16] == b"SQLite format 3\0" and header[18:20] == b"\x01\x01",
+                "制作库格式异常或处于 WAL 模式，请在原环境核查")
+        for suffix in ("-journal", "-wal", "-shm"):
+            require(not os.path.lexists(str(db) + suffix), "制作库仍有事务或待核的日志，请在原环境核查")
+        mode = "rw" if write else "ro"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=" + mode, uri=True,
+                                     timeout=30, isolation_level=None)) as cx:
+            if not write:
+                cx.execute("PRAGMA query_only=ON")
+            cx.execute("PRAGMA trusted_schema=OFF")
+            cx.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            require(os.path.samestat(info, db.lstat()), "制作库已更换，请核查原任务")
+            tables = cx.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('control','orders','versions')"
+            ).fetchall()
+            require(len(tables) == 3, "制作库结构不完整，请核查原环境")
+            control = cx.execute("SELECT id, stopped FROM control").fetchall()
+            require(control in ([(1, 0)], [(1, 1)]), "制作库停止状态异常")
+            cx.execute("SELECT id,event,brief,state,lease,until,created,updated FROM orders LIMIT 0")
+            cx.execute("SELECT job,number,folder,manifest,passed,delivered,accepted,reason FROM versions LIMIT 0")
+            cx.row_factory = sqlite3.Row
+            yield cx
+            require(os.path.samestat(info, db.lstat()), "制作库已更换，请核查原任务")
+            cx.commit()
 
 
 def validate_request(brief):
@@ -347,6 +446,9 @@ def parse(argv):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root",default=os.environ.get("WENLV_PRODUCTION_ROOT","~/.wenlv-production"))
     actions = p.add_subparsers(dest="action",required=True)
+    actions.add_parser("probe", help="只读核对制作库、停止状态和在途工单，不创建目录或数据库")
+    init = actions.add_parser("init", allow_abbrev=False, help="仅首次接入时在空目录新建制作库")
+    init.add_argument("--confirmed-new", action="store_true", help="已核实为全新环境，无旧任务")
     for action, names in {
         "list":"", "status":"id", "request":"id brief", "claim":"id", "renew":"id token",
         "review":"id token report files evidence", "deliver":"id token", "verify":"id",
@@ -362,10 +464,14 @@ def parse(argv):
 
 def run(argv):
     args = parse(argv)
+    if args.action == "probe":
+        return probe(args.root)
+    root = queue_root(args.root)
+    if args.action == "init":
+        return initialize(root, confirmed_new=args.confirmed_new)
     if getattr(args,"token",None) == "-":
         args.token = sys.stdin.readline().strip()
-    root = directory(args.root, create=True)
-    with database(root) as cx:
+    with database(root, write=args.action not in ("list", "status", "verify")) as cx:
         return execute(cx,root,args)
 
 

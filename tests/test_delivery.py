@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -26,9 +27,18 @@ class Handoff(unittest.TestCase):
     def test_key_normalization(self):
         self.assertEqual(delivery.event_key("　Ｄｏｔｓ  ＣＯＤＥＸ　"), "dotscodex")
 
+    def test_export_never_creates_missing_queue(self):
+        for root in (self.home, self.home / "private"):
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, "未初始化"):
+                delivery.export(root, self.asset.stem, production.digest(self.asset.read_bytes()))
+        self.assertFalse(any(self.home.iterdir()))
+
     def test_missing_order_cannot_export(self):
-        with self.assertRaisesRegex(ValueError, "未找到工单"):
+        production.run(["--root", str(self.home), "init", "--confirmed-new"])
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as opened, \
+                self.assertRaisesRegex(ValueError, "未找到工单"):
             delivery.export(self.home, self.asset.stem, production.digest(self.asset.read_bytes()))
+        self.assertTrue(opened.call_args.args[0].endswith("?mode=ro"))
         self.assertEqual(production.run(["--root", str(self.home), "list"])["orders"], [])
 
     def test_ledger_snapshot_matches_production(self):

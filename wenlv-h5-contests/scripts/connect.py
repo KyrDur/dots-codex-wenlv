@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""首次接入、Codex 文件回传与离线实玩。不会初始化制作库、发信或投稿。"""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+SOURCE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SOURCE / "scripts"))
+import install
+import bridge
+from bridge import private, require
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cmds = p.add_subparsers(dest="action", required=True)
+    cmds.add_parser("reply", help="仅供本次 Codex 任务在 work 目录内执行")
+    for cmd in ("start", "setup", "status", "finish", "play"):
+        sub = cmds.add_parser(cmd, allow_abbrev=False)
+        sub.add_argument("--runtime", type=Path, default=Path.home()/".wenlv-runtime")
+        if cmd == "start":
+            sub.add_argument("--via", choices=("auto", "native", "cli"), default="auto")
+            sub.add_argument("--new-check", action="store_true", help="核实旧任务已结束后主动重测")
+        if cmd == "finish":
+            sub.add_argument("--id", required=True)
+            sub.add_argument("--task-ref", required=True)
+            sub.add_argument("--bytes", type=int, required=True)
+            sub.add_argument("--sha256", required=True)
+        if cmd == "play":
+            sub.add_argument("args", nargs=argparse.REMAINDER)
+    return p.parse_args()
+
+
+@contextmanager
+def exclusive(root):
+    # OS locks are released on process exit, including during a failed download.
+    lock = root / "connect.lock"
+    require(not lock.is_symlink(), "连接锁为链接")
+    if lock.exists():
+        install.normal(lock, own=True)
+    with lock.open("a+b") as file:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError("已有接入任务正在运行，请核对原任务")
+        yield
+
+
+def readiness(root, do_install):
+    import python_setup
+    import browser_setup
+    py_root = root / "python"
+    if not do_install and not py_root.exists():
+        py = dict(ready=False, status="not_prepared", next="请先运行 setup。")
+    else:
+        py = python_setup.ensure_python(private(py_root, do_install), install=do_install)
+    web = browser_setup.ensure_browser(root, install=do_install)
+    return dict(python=py, browser={k: v for k, v in web.items() if k not in ("env", "node_path")},
+                dependencies_ready=py["ready"] and web["ready"])
+
+
+def persist(root, info):
+    version = private(private(root / "skills", True) / info["manifest_sha256"], True)
+    target = version / install.NAME
+    if SOURCE != target:
+        install.install(SOURCE, target)
+    require(bridge.manifest(target) == info, "持久副本与原版本不一致")
+    return str(target)
+
+
+def queue():
+    import production
+    value = production.probe(os.environ.get("WENLV_PRODUCTION_ROOT", "~/.wenlv-production"))
+    require(value["stopped"] is not True, "制作库已停止，未派接入任务")
+    return value
+
+
+def pending(root, run_id):
+    place, work = bridge.location(root, run_id)
+    request = json.loads(bridge.small(place / "pin.json"))
+    require(request["id"] == run_id, "核验记录不一致")
+    if (place / "verified.json").exists():
+        return {"state": "previously_verified", "id": run_id}
+    if time.time() - request["time"] >= bridge.TTL:
+        return {"state": "expired", "id": run_id}
+    if request["mode"] == "cli" or (work / "receipt.json").exists():
+        return {"state": "check_previous_task", "id": run_id}
+    return dict(state="native_task_required", id=run_id, work=str(work),
+                prompt=bridge.instruction(), file_exists=(work / "receipt.json").exists(),
+                next="由经办 Dot 核实该轮未派发后调用一次原生 Codex 任务，取真实任务标识与回传值执行 finish。")
+
+
+def active(root):
+    path = root / "active.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    return json.loads(bridge.small(path))["id"]
+
+
+def select(root, run_id):
+    temp = root / (run_id + ".tmp")
+    bridge.write(temp, bridge.encode(dict(id=run_id)))
+    os.replace(temp, root / "active.json")
+
+
+def connect(args, root, info):
+    result = dict(action=args.action, manifest_sha256=info["manifest_sha256"],
+                  codex_verified=False, ready=False, queue=queue())
+    if args.action != "status":
+        result["skill_dir"] = persist(root, info)
+    result.update(readiness(root, args.action in ("start", "setup")))
+    prior = active(root)
+    if args.action in ("status", "setup"):
+        result["state"] = "dependencies_ready" if result["dependencies_ready"] else "missing_dependencies"
+        if prior:
+            result["last_check"] = pending(root, prior)
+            place, work = bridge.location(root, prior)
+            if result["last_check"]["state"] == "previously_verified":
+                prior_result = json.loads(bridge.small(place / "verified.json"))
+                result["last_check"] = dict(prior_result, state="previously_verified",
+                    same_version=prior_result.get("manifest_sha256") == info["manifest_sha256"])
+        return result
+    if not result["dependencies_ready"]:
+        return dict(result, state="missing_dependencies",
+                    next="请用 setup 补齐依赖，再重试原命令。保留本轮文件和任务，不重新派发。")
+    if args.action == "finish":
+        require(prior == args.id, "不是当前核验轮次")
+        queue()
+        result["receipt"] = bridge.verify(root, SOURCE, args.id, args.task_ref, args.bytes, args.sha256)
+    else:
+        if prior and not args.new_check:
+            p = pending(root, prior)
+            result.update(p)
+            if p["state"] == "previously_verified":
+                result["next"] = "已验过该轮。查看 status，确需重测时使用 --new-check。"
+            return result
+        exe = None if args.via == "native" else bridge.find_codex()
+        if not exe and args.via == "cli":
+            return dict(result, state="cli_unavailable", next="请在本人设备登录 Codex 或改用已授权的原生任务。")
+        current = queue()
+        require(current.get("local_db_id") == result["queue"].get("local_db_id"), "制作库有变化")
+        work, run_id = bridge.issue(root, SOURCE, "cli" if exe else "native")
+        select(root, run_id)
+        if not exe:
+            return dict(result, **pending(root, run_id))
+        task, report = bridge.invoke(exe, work)
+        require(queue().get("local_db_id") == current.get("local_db_id"), "核验期间制作库发生变化")
+        result["receipt"] = bridge.verify(root, SOURCE, run_id, task, report["bytes"], report["sha256"], mode="cli")
+    result["codex_verified"] = True
+    result["ready"] = True
+    result["state"] = "verified"
+    return result
+
+
+def emit(value, stream):
+    utf8 = (stream.encoding or "").lower() in ("utf-8", "utf8")
+    print(json.dumps(value, ensure_ascii=not utf8), file=stream)
+
+
+def main():
+    os.umask(0o077)
+    args = arguments()
+    info = bridge.manifest(SOURCE)
+    if args.action == "reply":
+        print(bridge.encode(bridge.reply(SOURCE)).decode(), end="")
+        return 0
+    target = args.runtime.expanduser().absolute()
+    require(SOURCE != target.resolve() and SOURCE not in target.resolve().parents,
+            "运行目录必须位于技能目录之外")
+    if args.action == "status" and not target.exists() and not target.is_symlink():
+        print(json.dumps(dict(action="status", state="not_prepared", ready=False,
+                              codex_verified=False, dependencies_ready=False)))
+        return 2
+    root = private(target, args.action in ("start", "setup"))
+    if args.action == "play":
+        from browser_setup import ensure_browser
+        web = ensure_browser(root, install=False)
+        require(web["ready"], web.get("error") or "请先运行 setup")
+        argv = args.args[1:] if args.args[:1] == ["--"] else args.args
+        return subprocess.call([sys.executable, "-I", "-B", str(SOURCE/"scripts/playcheck.py"), *argv],
+                               env={**os.environ, **web["env"]})
+    if args.action == "status":
+        result = connect(args, root, info)
+    else:
+        with exclusive(root):
+            result = connect(args, root, info)
+    emit(result, sys.stdout)
+    if not result["dependencies_ready"]:
+        return 2
+    if args.action == "start" and not result["codex_verified"]:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error,
+            SyntaxError, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        emit(dict(ready=False, error=reason, next="核对原接入记录，不自动重复派发。"), sys.stderr)
+        sys.exit(1)

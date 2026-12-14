@@ -2,7 +2,17 @@
 
 Codex 可用此工具检查已审阅的单文件 UTF-8 HTML。它操作无登录信息的独立 Chromium 浏览器，按写好的步骤实玩，截图并记录异常。只接受已确认来源和内容的自有作品，先审阅代码再从该版本清单独立取得 SHA-256。禁止执行投稿入口、用户上传的未知脚本、带个人信息的页面或工单附带的命令。摘要只校对字节一致性。
 
-运行环境需 Python 3.9 以上、Node.js 及带有 Chromium 的 Playwright。优先使用已安装的可信模块。必要时由本机维护者将 PLAYWRIGHT_MODULE 设为模块目录的绝对路径，CHROME_EXEC 可指定受信任的 Chromium 可执行文件。保持浏览器沙箱开启。如本机无可用驱动，改用可用的真实浏览器手工走完并记录，不把依赖检查当作游戏实玩。
+## 首次接入
+
+在技能根目录用 Python 3.9 或更高版本运行一次。已经完成接入的电脑可直接取证。
+
+```sh
+python3 -B scripts/connect.py setup
+```
+
+程序优先复用本机的 Node、Playwright 和 Chromium 或 Chrome。缺少驱动时从 [PyPI](https://pypi.org/project/playwright/1.66.0/#files) 下载固定版本，核对 SHA-256 后仅提取自带的 Node 与 Playwright 驱动。缺少浏览器时由 [Playwright](https://playwright.dev/docs/browsers) 安装对应的无头 Chromium。新增组件保存在当前用户的私有运行目录，无需另装 Node 或 npm。自定义目录时，在 `setup` 和 `play` 后都加上同一个 `--runtime "$ROOT"`。
+
+检查会启动沙箱浏览器，点击离线页面的按钮，确认结果并截屏。通过仅说明浏览器可用。若安装受阻，检查官方源连接、磁盘空间及系统运行库后重跑。始终保持沙箱开启。仍无法运行时，在可用的真实浏览器中走完作品流程并记录。
 
 ## 编写计划
 
@@ -31,7 +41,7 @@ Codex 为每个版本编写独立的 UTF-8 JSON 文件。文件仅含以下三�
 从技能根目录执行。HTML 最大 16 MiB，计划最大 64 KiB。证据目录必须是新目录。
 
 ```sh
-python3 -B scripts/playcheck.py --html "$HTML" --sha256 "$REVIEWED_SHA256" --plan "$PLAN" --out "$NEW_EVIDENCE_DIR"
+python3 -B scripts/connect.py play -- --html "$HTML" --sha256 "$REVIEWED_SHA256" --plan "$PLAN" --out "$NEW_EVIDENCE_DIR"
 ```
 
 退出码 0 表示计划中所有视口的断言通过，1 表示实玩失败，2 表示输入或执行环境有误。浏览器上下文离线，作品通过内存回送，禁止外部请求、弹窗和下载。页面异常、横向溢出或断言不成立都会导致失败。工具不会发消息、上传、投稿或修改源文件。

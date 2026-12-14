@@ -11,8 +11,9 @@ def account_hash(account):
     require(re.fullmatch(r"[a-z0-9_.-]+:[^\s:]+",name), "需从登录会话取得服务名和当前账号")
     return hashlib.sha256(name.encode()).hexdigest()
 
-def validate(data):
-    require(isinstance(data,dict) and data and set(data)<=FIELDS.keys(),"只接受支持的报名字段")
+def validate(data, *, allow_empty=False):
+    require(isinstance(data,dict) and set(data)<=FIELDS.keys(),"只接受支持的报名字段")
+    require(allow_empty or data, "更新时至少填写一项报名资料")
     require(all(isinstance(x,str) and x.strip() and len(x)<512 and x.isprintable() for x in data.values()),"资料有空白或异常字符")
     if "phone" in data:
         require(re.fullmatch(r"[+()0-9 -]{6,28}",data["phone"]), "请核实联系电话")
@@ -60,13 +61,14 @@ def authorized_fields(home,account,fields):
     obj=json.loads(vault(home).decrypt(path.read_bytes()))
     require(obj['owner']==owner and obj['account']==account,"资料归属不匹配")
     data=obj["data"]
-    validate(data)
+    validate(data, allow_empty=True)
     return {k:data[k] for k in fields if k in data}
 
 def main():
     import argparse
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['locate','init','status','update'])
+    parser.add_argument('action', choices=['locate','init','status','update'],
+                        help='locate 核对绑定，init 可只绑定账号，status 查字段名，update 至少填写一项')
     parser.add_argument('--stdin-json',action='store_true',help='仅从宿主安全输入流读取账号和所需字段')
     parser.add_argument('--extended',action='store_true',help='仅在需要时额外询问地址和身份证号码')
     opt=parser.parse_args()
@@ -75,7 +77,8 @@ def main():
         account=account_hash(obj['account'])
         data=obj.get('fields',{})
     else:
-        require(sys.stdin.isatty(),"在本机终端交互输入，或从私有输入流读取")
+        if not sys.stdin.isatty():
+            parser.error("请在本机终端隐藏输入，或用 --stdin-json 从宿主受保护的输入流读取。勿把资料发到制作工单。")
         account=account_hash(getpass.getpass('已登录服务名与账号，用英文冒号连接（隐藏输入） '))
         data={}
         if opt.action in ('init','update'):
@@ -90,7 +93,7 @@ def main():
     if opt.action=='locate':
         return out(bound=home.exists())
     if opt.action=='init':
-        validate(data)
+        validate(data, allow_empty=True)
         import cryptography.fernet
         root.mkdir(mode=0o700,exist_ok=True)
         private(root,True)
@@ -103,9 +106,11 @@ def main():
         current=authorized_fields(home,account,FIELDS)
         if opt.action=='status':
             return out(available=sorted(current))
+        if data == {}:
+            parser.error("update 至少填写一项报名资料。仅核对绑定或字段名时请用 locate 或 status。")
         validate(data)
         data={**current,**data}
-    validate(data)
+        validate(data)
     obj=dict(owner=owner,account=account,data=data)
     atomic(home/'profile.enc',vault(home,opt.action=='init').encrypt(json.dumps(obj,ensure_ascii=False).encode()))
     require(authorized_fields(home,account,FIELDS)==data,"保存后复核失败")

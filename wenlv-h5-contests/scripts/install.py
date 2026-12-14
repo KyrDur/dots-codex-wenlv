@@ -17,7 +17,8 @@ import zipfile
 NAME = "wenlv-h5-contests"
 MANIFEST = "SHA256SUMS"
 FILES = {
-    "SKILL.md", "requirements.txt",
+    "SKILL.md", "requirements.txt", "START_HERE.md",
+    "scripts/connect.py", "scripts/bridge.py", "scripts/browser_setup.py", "scripts/python_setup.py",
     "scripts/check.py", "scripts/ledger.py", "scripts/profile.py", "scripts/read_page.py",
     "scripts/fill_form.py", "scripts/production.py", "scripts/replies.py",
     "scripts/playcheck.py", "scripts/install.py", "scripts/delivery.py",

@@ -13,8 +13,8 @@ def event_key(value):
 
 def export(root, job, pin):
     # Only export an accepted, still-intact version from this queue.
-    target = prod.directory(root)
-    with prod.database(target) as cx:
+    target = prod.queue_root(root)
+    with prod.database(target, write=False) as cx:
         info = prod.execute(cx,target,prod.parse(["status",job]))
         checked = prod.execute(cx,target,prod.parse(["verify",job]))
         prod.require(not checked["stopped"] and checked["state"] == "accepted"

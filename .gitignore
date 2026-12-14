@@ -16,6 +16,7 @@
 !/tools/release.py
 /wenlv-h5-contests/*
 !/wenlv-h5-contests/SKILL.md
+!/wenlv-h5-contests/START_HERE.md
 !/wenlv-h5-contests/SHA256SUMS
 !/wenlv-h5-contests/requirements.txt
 !/wenlv-h5-contests/references/

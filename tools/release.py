@@ -15,13 +15,15 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "wenlv-h5-contests"
 SOURCE = ROOT / NAME
-VERSION = "v1.0.0"
+VERSION = "v1.1.0"
 PREFIX = "dots-codex-wenlv-" + VERSION
 START = "新用户启动词.txt"
 EXTRAS = {
     "README.md", "docs/使用与验收.md", START, ".gitattributes", ".gitignore",
     "tools/release.py", "tests/test_delivery.py", "tests/test_install.py",
     "tests/test_playcheck.py", "tests/test_production.py", "tests/test_replies.py",
+    "tests/test_bridge.py", "tests/test_python_setup.py", "tests/test_browser_setup.py",
+    "tests/test_first_run.py",
 }
 PRIVATE = re.compile(
     r"/(?:Users|home)/[^/\s]+/|[A-Z]:\\Users\\|"
@@ -98,10 +100,12 @@ def isolated_install(blob):
             result = run(src, "install", "--dest", str(dest))
             require(result["status"] == "installed" and Path(result["dest"]) == dest, "安装失败")
             require(run(src, "install", "--dest", str(dest))["status"] == "unchanged", "重复安装异常")
-            require(run(dest, "check")["intact_and_ready"], "依赖不完整")
+            require(run(dest, "check")["python_ready"], "依赖不完整")
             queue = home / "production"
-            def production(action):
-                return run(dest, "production", "--root", str(queue), action)
+            def production(*actions):
+                return run(dest, "production", "--root", str(queue), *actions)
+            require(production("probe")["stopped"] is None and not queue.exists(), "只读检查误建库")
+            require(production("init", "--confirmed-new")["initialized"], "制作库未初始化")
             require(production("list") == {"stopped": False, "orders": []}, "队列不是初始状态")
             require(production("stop")["stopped"] and production("list")["stopped"], "停止未生效")
             require(not (home / ".wenlv-private").exists(), "意外初始化个人资料")
@@ -143,8 +147,12 @@ def main():
     bundle.update(sources)
     bundle[NAME + ".zip"] = skill
     assets = {NAME + ".zip": skill, PREFIX + ".zip": archive(bundle, PREFIX + "/"),
-              START: bundle[START]}
+              "start-here.txt": bundle[START]}
     assets["SHA256SUMS"] = sums(assets)
+    if args.check and (ROOT / (NAME + ".zip")).is_file():
+        with ZipFile(ROOT / (NAME + ".zip")) as embedded:
+            require(embedded.testzip() is None and sorted(embedded.namelist()) == sorted(sources)
+                    and all(embedded.read(n) == raw for n, raw in sources.items()), "随附 ZIP 与校验源码不一致")
     if not args.check:
         dist = ROOT / "dist"
         require(not dist.is_symlink(), "输出目录为链接")

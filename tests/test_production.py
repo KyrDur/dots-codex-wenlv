@@ -1,11 +1,13 @@
 """Use the repository's own files for isolated queue and integrity checks."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,6 +43,13 @@ class ProductionTests(unittest.TestCase):
 
     def go(self, *args):
         return production.run(["--root", str(self.root), *args])
+
+    def initialize(self):
+        return self.go("init", "--confirmed-new")
+
+    @property
+    def db(self):
+        return self.root / "production.sqlite3"
 
     def request(self):
         data = self.base / "request.json"
@@ -86,6 +95,7 @@ class ProductionTests(unittest.TestCase):
             production.snapshot(self.work)
 
     def test_threshold_boundaries(self):
+        self.initialize()
         self.request()
         self.assertEqual(85, self.go("status", self.job)["request"]["threshold"])
         for n in (84, 101, 85.0, True):
@@ -110,6 +120,7 @@ class ProductionTests(unittest.TestCase):
                 production.validate_request(dict(self.request_data, deliverables=names))
 
     def test_idempotent_request_and_duplicate_event(self):
+        self.initialize()
         first = self.request()
         self.assertTrue(self.request()["existing"])
         self.request_data["threshold"] = 92
@@ -121,6 +132,7 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in self.go("list")["orders"]], [first["id"]])
 
     def test_concurrent_claim_and_expiry(self):
+        self.initialize()
         self.request()
 
         def claim_one(_):
@@ -139,6 +151,7 @@ class ProductionTests(unittest.TestCase):
             self.assertNotEqual(self.go("claim", self.job)["token"], lease["token"])
 
     def test_stop_invalidates_lease(self):
+        self.initialize()
         self.request()
         token = self.go("claim", self.job)["token"]
         self.go("renew", self.job, token)
@@ -154,6 +167,7 @@ class ProductionTests(unittest.TestCase):
         self.assertNotEqual(token, self.go("claim", self.job)["token"])
 
     def test_cannot_deliver_unreviewed_source(self):
+        self.initialize()
         self.request()
         token = self.go("claim", self.job)["token"]
         with self.assertRaisesRegex(ValueError, "未达标"):
@@ -164,11 +178,193 @@ class ProductionTests(unittest.TestCase):
     def test_private_directory_mode(self):
         self.root.mkdir()
         self.root.chmod(0o755)
+        for args in (("init", "--confirmed-new"), ("probe",), ("list",), ("stop",)):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "0700"):
+                self.go(*args)
+        self.assertFalse(any(self.root.iterdir()))
+
+    def test_probe_and_all_other_commands_never_create_missing_queue(self):
+        job, path = self.job, str(self.asset)
+        commands = [
+            ("list",), ("status", job), ("request", job, path), ("claim", job),
+            ("renew", job, job), ("review", job, job, path, path, path),
+            ("deliver", job, job), ("verify", job), ("accept", job, job),
+            ("return", job, job, job), ("stop",), ("resume", "--confirmed"),
+        ]
+        for reason in ("directory_missing", "database_missing"):
+            if reason == "database_missing":
+                self.root.mkdir(mode=0o700)
+            state = self.go("probe")
+            self.assertFalse(state["initialized"])
+            self.assertEqual(state["reason"], reason)
+            self.assertIsNone(state["in_flight"])
+            self.assertIsNone(state["stopped"])
+            for args in commands:
+                with self.subTest(reason=reason, args=args), self.assertRaisesRegex(ValueError, "未初始化"):
+                    self.go(*args)
+            if reason == "directory_missing":
+                self.assertFalse(self.root.exists())
+            else:
+                self.assertFalse(any(self.root.iterdir()))
+
+    def test_init_requires_explicit_confirmation_and_an_empty_directory(self):
+        with self.assertRaisesRegex(ValueError, "--confirmed-new"):
+            self.go("init")
+        self.assertFalse(self.root.exists())
+        self.root.mkdir(mode=0o700)
+        for name in (".production-init", ".DS_Store", self.job, self.db.name,
+                     self.db.name+"-wal", self.db.name+"-shm", self.db.name+"-journal"):
+            with self.subTest(name=name):
+                entry = self.root / name
+                if name == self.job:
+                    entry.mkdir()
+                else:
+                    entry.write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "非空"):
+                    self.initialize()
+                self.assertEqual([entry], list(self.root.iterdir()))
+                if entry.is_dir():
+                    entry.rmdir()
+                else:
+                    entry.unlink()
+        state = self.initialize()
+        self.assertEqual(self.go("probe"), state)
+        self.assertTrue(state["initialized"])
+        self.assertFalse(state["stopped"])
+        self.assertFalse(state["in_flight"])
+        self.assertEqual(0, state["order_count"])
+        self.assertEqual([self.db], list(self.root.iterdir()))
+
+    def test_init_race_has_a_single_winner(self):
+        def once(_):
+            try:
+                return self.initialize()
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = [x for x in pool.map(once, range(6)) if x]
+        self.assertEqual([self.go("probe")], results)
+        self.assertEqual(1, self.db.stat().st_nlink)
+        self.assertEqual([self.db], list(self.root.iterdir()))
+
+    def test_init_cannot_reset_stopped_queue_or_pending_orders(self):
+        original = self.initialize()
+        self.request()
+        self.go("stop")
+        before = self.db.read_bytes()
+        with self.assertRaisesRegex(ValueError, "非空"):
+            self.initialize()
+        self.assertEqual(self.go("probe"), dict(original, stopped=True, order_count=1, in_flight=True))
+        self.assertTrue(self.go("list")["stopped"])
+        self.assertTrue(self.go("status", self.job)["stopped"])
+        self.assertEqual(before, self.db.read_bytes())
+
+    def test_sqlite_error_cannot_publish_partial_database(self):
+        with patch.object(sqlite3, "connect", side_effect=sqlite3.OperationalError("I/O")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.initialize()
+        self.assertFalse(any(self.root.iterdir()))
+        self.assertEqual("database_missing", self.go("probe")["reason"])
+
+    def test_reads_use_read_only_uris_and_never_take_writer_lock(self):
+        self.root = self.base / ("制作 # %" if os.name == "nt" else "制作 ?mode=rwc # %")
+        self.initialize()
+        self.request()
+        before = self.db.read_bytes(), self.db.stat().st_mtime_ns
+        connect = sqlite3.connect
+        with closing(connect(self.db)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch.object(sqlite3, "connect", wraps=connect) as opened:
+                self.assertTrue(self.go("probe")["in_flight"])
+                self.assertFalse(self.go("list")["stopped"])
+                self.assertEqual(self.job, self.go("status", self.job)["id"])
+                with self.assertRaisesRegex(ValueError, "没有已交付"):
+                    self.go("verify", self.job)
+                self.assertEqual(4, opened.call_count)
+                for call in opened.call_args_list:
+                    self.assertEqual(self.db.as_uri()+"?mode=ro", call.args[0])
+                    self.assertTrue(call.kwargs["uri"])
+        self.assertEqual(before, (self.db.read_bytes(), self.db.stat().st_mtime_ns))
+        self.assertEqual([self.db], list(self.root.iterdir()))
+
+    def test_database_removed_during_open_is_not_recreated(self):
+        connect = sqlite3.connect
+        def remove_then_open(filename, **kwargs):
+            self.db.unlink()
+            return connect(filename, **kwargs)
+
+        for action in ("list", "stop"):
+            with self.subTest(action=action):
+                self.initialize()
+                with patch.object(sqlite3, "connect", side_effect=remove_then_open):
+                    with self.assertRaises((sqlite3.Error, PermissionError)):
+                        self.go(action)
+                if os.name == "nt" and self.db.exists():
+                    self.db.unlink()
+                self.assertFalse(any(self.root.iterdir()))
+
+    def test_incomplete_schema_and_lost_stop_record_cannot_be_repaired_implicitly(self):
+        for sql in ("DELETE FROM control", "UPDATE control SET stopped=2", "DROP TABLE versions"):
+            self.initialize()
+            with closing(sqlite3.connect(self.db)) as cx:
+                cx.execute(sql)
+                cx.commit()
+            before = self.db.read_bytes()
+            for args in (("probe",), ("list",), ("stop",), ("resume", "--confirmed")):
+                with self.subTest(sql=sql,args=args), self.assertRaises(ValueError):
+                    self.go(*args)
+                self.assertEqual(before, self.db.read_bytes())
+            self.db.unlink()
+
+    def test_unresolved_journal_or_wal_is_not_opened(self):
+        self.initialize()
+        for suffix in ("-journal", "-shm", "-wal"):
+            sidecar = self.db.with_name(self.db.name + suffix)
+            sidecar.touch()
+            for action in ("list", "probe", "stop"):
+                with self.subTest(suffix=suffix,action=action), self.assertRaisesRegex(ValueError, "日志"):
+                    self.go(action)
+            self.assertTrue(sidecar.is_file())
+            sidecar.unlink()
+        with closing(sqlite3.connect(self.db)) as cx:
+            self.assertEqual(cx.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        with self.assertRaisesRegex(ValueError, "WAL"):
+            self.go("list")
+        self.assertEqual([self.db], list(self.root.iterdir()))
+
+    @unittest.skipIf(os.name == "nt", "Link creation may require additional privileges")
+    def test_rejects_linked_root_or_database(self):
+        loop = self.base / "loop"
+        loop.symlink_to(loop, target_is_directory=True)
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), "--root", str(loop / "private"),
+                                 "init", "--confirmed-new"], capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("error", json.loads(result.stderr))
+        self.root.symlink_to(self.work, target_is_directory=True)
         with self.assertRaises(ValueError):
-            self.request()
+            self.initialize()
+        self.root.unlink()
+        self.initialize()
+        saved = self.db.rename(self.base / self.db.name)
+        self.db.symlink_to(saved)
+        with self.assertRaises(ValueError):
+            self.go("list")
+        self.db.unlink()
+        os.link(saved, self.db)
+        with self.assertRaises(ValueError):
+            self.go("stop")
 
     def test_cli_env(self):
         env = dict(os.environ, WENLV_PRODUCTION_ROOT=str(self.root))
+        for args in (("list",), ("init",), ("init", "--confirmed")):
+            result = subprocess.run([sys.executable, "-B", str(SCRIPT), *args], env=env,
+                                    capture_output=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.root.exists())
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), "init", "--confirmed-new"], env=env,
+                                capture_output=True, check=True, timeout=30)
+        self.assertTrue(json.loads(result.stdout)["initialized"])
         result = subprocess.run([sys.executable, "-B", str(SCRIPT), "list"], env=env,
                                 capture_output=True, check=True, timeout=30)
         self.assertEqual({"stopped": False, "orders": []}, json.loads(result.stdout))

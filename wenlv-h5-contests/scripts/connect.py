@@ -26,6 +26,8 @@ def arguments():
         sub = cmds.add_parser(cmd, allow_abbrev=False)
         sub.add_argument("--runtime", type=Path, default=Path.home()/".wenlv-runtime")
         if cmd == "start":
+            sub.add_argument("--work", action="store_true",
+                             help="本人委托本次找赛和制作时使用。由 Dot 当轮继续，不授予外发或排程权限")
             sub.add_argument("--via", choices=("auto", "native", "cli"), default="auto")
             sub.add_argument("--new-check", action="store_true", help="核实旧任务已结束后主动重测")
         if cmd == "finish":
@@ -116,7 +118,42 @@ def select(root, run_id):
     os.replace(temp, root / "active.json")
 
 
+def next_for_dot(result):
+    """Return an instruction to the host. No work order is created by a connection check."""
+    if result.get("state") == "previously_verified":
+        action = "check_existing"
+        instruction = ("立即查公开赛事，复核当前连接、历史回执与技能版本。"
+                       "原连接可用且版本一致就沿用。需要换版核验时核清旧任务结束后加 --new-check，"
+                       "完成后同轮继续制作。")
+    elif not result["ready"]:
+        action = "screen_only"
+        instruction = ("先核查公开赛事，同时按接入状态续办。未验通前不派制作单。"
+                       "给出本届来源、筛选结果和未解决事项。")
+    elif result["queue"].get("in_flight"):
+        action = "review_existing"
+        instruction = ("先核对原工单和实际制作任务，沿用原稿，不重复派发。"
+                       "等待中的单场不影响核查其他赛事。")
+    else:
+        action = "screen_and_dispatch"
+        instruction = ("本轮继续查本届官网，核对互动形式、目标赛道现金、报名和交稿期限。"
+                       "核实资格、规则、历史、原库和停控后，给 Codex 派第一场合格作品，实玩、复测、验收。"
+                       "仅缺上线或交件许可时先交付私有作品。无合格项则回报已查来源和原因。")
+    return dict(scope="find_and_make_once", action=action, instruction=instruction,
+                guide="references/dispatch.md", grants_outbound=False, grants_schedule=False)
+
+
 def connect(args, root, info):
+    requested = args.action == "start" and getattr(args, "work", False)
+    if args.action == "finish" and args.id == active(root):
+        place, _ = bridge.location(root, args.id)
+        requested = json.loads(bridge.small(place / "pin.json")).get("purpose") == "find_and_make_once"
+    result = connect_once(args, root, info)
+    if requested:
+        result["dot"] = next_for_dot(result)
+    return result
+
+
+def connect_once(args, root, info):
     result = dict(action=args.action, manifest_sha256=info["manifest_sha256"],
                   codex_verified=False, ready=False, queue=queue())
     if args.action != "status":
@@ -138,13 +175,18 @@ def connect(args, root, info):
                     next="请用 setup 补齐依赖，再重试原命令。保留本轮文件和任务，不重新派发。")
     if args.action == "finish":
         require(prior == args.id, "不是当前核验轮次")
-        queue()
+        current = queue()
+        require(current.get("local_db_id") == result["queue"].get("local_db_id"), "制作库有变化")
+        result["queue"] = current
         result["receipt"] = bridge.verify(root, SOURCE, args.id, args.task_ref, args.bytes, args.sha256)
     else:
         if prior and not args.new_check:
             p = pending(root, prior)
             result.update(p)
             if p["state"] == "previously_verified":
+                place, _ = bridge.location(root, prior)
+                prior_record = json.loads(bridge.small(place / "verified.json"))
+                result["same_version"] = prior_record.get("manifest_sha256") == info["manifest_sha256"]
                 result["next"] = "已验过该轮。查看 status，确需重测时使用 --new-check。"
             return result
         exe = None if args.via == "native" else bridge.find_codex()
@@ -152,12 +194,14 @@ def connect(args, root, info):
             return dict(result, state="cli_unavailable", next="请在本人设备登录 Codex 或改用已授权的原生任务。")
         current = queue()
         require(current.get("local_db_id") == result["queue"].get("local_db_id"), "制作库有变化")
-        work, run_id = bridge.issue(root, SOURCE, "cli" if exe else "native")
+        work, run_id = bridge.issue(root, SOURCE, "cli" if exe else "native",
+                                    work_requested=getattr(args, "work", False))
         select(root, run_id)
         if not exe:
             return dict(result, **pending(root, run_id))
         task, report = bridge.invoke(exe, work)
-        require(queue().get("local_db_id") == current.get("local_db_id"), "核验期间制作库发生变化")
+        result["queue"] = queue()
+        require(result["queue"].get("local_db_id") == current.get("local_db_id"), "核验期间制作库发生变化")
         result["receipt"] = bridge.verify(root, SOURCE, run_id, task, report["bytes"], report["sha256"], mode="cli")
     result["codex_verified"] = True
     result["ready"] = True

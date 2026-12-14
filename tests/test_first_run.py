@@ -31,6 +31,15 @@ class FirstRun(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stderr[:250])
         return result.stdout
 
+    def test_user_entry_points_start_work_in_one_message(self):
+        phrase = (SOURCE.parent / "新用户启动词.txt").read_text(encoding="utf-8").strip()
+        self.assertEqual("用这个包找比赛，合适的就让 Codex 做作品。", phrase)
+        for file in (SOURCE.parent / "README.md", SOURCE.parent / "docs/使用与验收.md",
+                     SOURCE / "START_HERE.md", SOURCE / "SKILL.md"):
+            self.assertIn(phrase, file.read_text(encoding="utf-8"))
+        self.assertIn("--work", self.call("connect", "start", "--help"))
+        self.assertFalse((self.home / ".wenlv-runtime").exists())
+
     def test_status_when_runtime_absent(self):
         result = json.loads(self.call("connect", "status", code=2))
         self.assertFalse(result["ready"])

@@ -315,6 +315,65 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(first["id"], retry["receipt"]["id"])
         self.assertEqual(1, len(list((self.root / "links").iterdir())))
 
+    def test_work_continues_on_native_finish_without_granting_submission(self):
+        start = self.action(work=True)
+        self.assertEqual("screen_only", start["dot"]["action"])
+        self.assertEqual("native_task_required", start["state"])
+        work = Path(start["work"])
+        pin = json.loads((work.parent / "pin.json").read_bytes())
+        self.assertEqual("find_and_make_once", pin["purpose"])
+        reply = json.loads(self.reply_command(work).stdout)
+        finish = self.action("finish", id=start["id"], task_ref=self.id(), **reply)
+        self.assertTrue(finish["ready"])
+        self.assertEqual("screen_and_dispatch", finish["dot"]["action"])
+        self.assertFalse(finish["dot"]["grants_outbound"])
+        self.assertFalse(finish["dot"]["grants_schedule"])
+        self.assertNotIn("dot", self.action("status"))
+        self.assertNotIn("dot", self.action("setup"))
+        prior = self.action(work=True)
+        self.assertEqual("check_existing", prior["dot"]["action"])
+        self.assertTrue(prior["same_version"])
+        self.assertFalse(prior["ready"])
+        self.assertEqual(1, len(list((self.root / "links").iterdir())))
+        self.assertFalse((self.home / "unused").exists())
+
+    def test_verification_only_does_not_inherit_work(self):
+        start = self.action()
+        self.assertNotIn("dot", start)
+        self.assertNotIn("purpose", json.loads((Path(start["work"])/"request.json").read_bytes()))
+        reply = json.loads(self.reply_command(Path(start["work"])).stdout)
+        finish = self.action("finish", id=start["id"], task_ref=self.id(), **reply)
+        self.assertNotIn("dot", finish)
+        self.assertTrue(finish["ready"])
+
+    def test_work_waits_for_tools_and_checks_original_orders(self):
+        self.ready.return_value = dict(dependencies_ready=False)
+        blocked = self.action(work=True)
+        self.assertEqual("screen_only", blocked["dot"]["action"])
+        self.assertIsNone(connect.active(self.root))
+        self.ready.return_value = dict(dependencies_ready=True)
+        start = self.action(work=True)
+        self.probe.return_value = dict(initialized=True, in_flight=True, stopped=False)
+        reply = json.loads(self.reply_command(Path(start["work"])).stdout)
+        result = self.action("finish", id=start["id"], task_ref=self.id(), **reply)
+        self.assertEqual("review_existing", result["dot"]["action"])
+
+    def test_work_flag_cannot_bypass_stop(self):
+        self.probe.return_value = dict(stopped=True)
+        with self.assertRaisesRegex(ValueError, "停止"):
+            self.action(work=True)
+        self.assertIsNone(connect.active(self.root))
+
+    def test_work_purpose_cannot_be_added_to_issued_request(self):
+        start = self.action()
+        work = Path(start["work"])
+        request = work / "request.json"
+        request.write_bytes(bridge.encode(dict(json.loads(request.read_bytes()), purpose="find_and_make_once")))
+        reply = json.loads(self.reply_command(work).stdout)
+        with self.assertRaises(ValueError):
+            self.action("finish", id=start["id"], task_ref=self.id(), **reply)
+        self.assertFalse((work.parent / "verified.json").exists())
+
     def test_pending_cli_is_not_invoked_again(self):
         self.issue("cli")
         connect.select(self.root, self.run_id)

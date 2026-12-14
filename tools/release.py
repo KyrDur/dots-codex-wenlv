@@ -15,7 +15,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "wenlv-h5-contests"
 SOURCE = ROOT / NAME
-VERSION = "v1.1.0"
+VERSION = "v1.2.0"
 PREFIX = "dots-codex-wenlv-" + VERSION
 START = "新用户启动词.txt"
 EXTRAS = {

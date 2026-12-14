@@ -72,7 +72,7 @@ def expected_file(request, summary):
     return encode(dict(request_sha256=sha(encode(request)), id=request["id"], **summary))
 
 
-def issue(root, source, mode):
+def issue(root, source, mode, *, work_requested=False):
     """Only work/ is the Codex working directory. Keep the original challenge outside it."""
     links = private(root / "links", True)
     run_id = secrets.token_hex(16)
@@ -80,6 +80,9 @@ def issue(root, source, mode):
     place.mkdir(mode=0o700)
     work = private(place / "work", True)
     request = dict(id=run_id, time=int(time.time()), source=manifest(source), mode=mode)
+    if work_requested:
+        # Bind this round's requested continuation to both the private pin and the receipt.
+        request["purpose"] = "find_and_make_once"
     install.install(source, work / NAME)
     write(place / "pin.json", encode(request))
     write(work / "request.json", encode(request))

@@ -23,6 +23,7 @@
 !/wenlv-h5-contests/scripts/
 /wenlv-h5-contests/scripts/*
 !/wenlv-h5-contests/scripts/*.py
+!/wenlv-h5-contests/scripts/workbook.mjs
 /wenlv-h5-contests/references/*
 !/wenlv-h5-contests/references/*.md
 __pycache__/

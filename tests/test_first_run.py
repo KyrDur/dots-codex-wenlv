@@ -76,7 +76,8 @@ class FirstRun(unittest.TestCase):
         self.assertFalse((self.home / "uninitialized").exists())
 
     def test_quick_check_cannot_report_a_connection(self):
-        state = json.loads(self.call("check"))
+        with patch.dict(self.env, PATH=""):
+            state = json.loads(self.call("check"))
         self.assertTrue(state["python_ready"])
         self.assertFalse(state["ready"])
         self.assertFalse(state["browser_verified"])
@@ -95,10 +96,12 @@ class FirstRun(unittest.TestCase):
 
     def test_current_release_has_instructions_and_no_runtime_files(self):
         names = [line.split("  ", 1)[1] for line in (self.root / "SHA256SUMS").read_text().splitlines()]
-        self.assertIn("START_HERE.md", names)
-        self.assertIn("scripts/connect.py", names)
+        for required in ("START_HERE.md", "scripts/connect.py", "scripts/archive.py",
+                         "scripts/mail_guard.py", "scripts/workbook.mjs", "references/mail.md"):
+            self.assertIn(required, names)
         for name in names:
-            self.assertIn(Path(name).suffix, (".py", ".txt", ".md"))
+            if name != "scripts/workbook.mjs":
+                self.assertIn(Path(name).suffix, (".py", ".txt", ".md"))
 
 
 if __name__ == "__main__":

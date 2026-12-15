@@ -67,20 +67,29 @@ class InstallerChecks(unittest.TestCase):
         self.assertFalse((self.root / ".wenlv-private").exists())
 
     def test_installs_only_manifest_paths_and_idempotent(self):
-        (self.src / "binding.json").write_bytes(os.urandom(16))
-        (self.src / "scripts" / "replies.sqlite3").write_bytes(os.urandom(24))
+        private = ("binding.json", "scripts/replies.sqlite3", "scripts/mail_guard.sqlite3",
+                   "scripts/archive.json", "scripts/report.xlsx", "scripts/local.mjs")
+        for name in private:
+            (self.src / name).write_bytes(os.urandom(16))
         result = self.invoke()
         self.assertEqual(result["status"], "installed")
         self.assertEqual(installer.installed(self.dest), installer.verify(self.src))
         self.assertEqual(self.invoke()["status"], "unchanged")
-        self.assertFalse((self.dest / "binding.json").exists())
+        for name in private:
+            self.assertFalse((self.dest / name).exists())
         if hasattr(os, "getuid"):
             self.assertFalse(any(p.stat().st_mode & 0o077 for p in self.dest.rglob("*")))
 
     def test_fail_closed_tamper(self):
-        (self.src / "scripts" / "ledger.py").write_bytes(os.urandom(16))
-        self.invoke(ok=False)
-        self.assertFalse(self.dest.exists())
+        for name in ("scripts/ledger.py", "scripts/workbook.mjs", "scripts/archive.py",
+                     "scripts/mail_guard.py", "references/mail.md"):
+            with self.subTest(name=name):
+                path = self.src / name
+                original = path.read_bytes()
+                path.write_bytes(os.urandom(16))
+                self.invoke(ok=False)
+                self.assertFalse(self.dest.exists())
+                path.write_bytes(original)
 
     def test_fail_closed_manifest(self):
         original = self.manifest.read_text(encoding="utf-8")

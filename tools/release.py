@@ -15,7 +15,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "wenlv-h5-contests"
 SOURCE = ROOT / NAME
-VERSION = "v1.4.0"
+VERSION = "v1.5.0"
 PREFIX = "dots-codex-wenlv-" + VERSION
 START = "新用户启动词.txt"
 EXTRAS = {
@@ -24,13 +24,14 @@ EXTRAS = {
     "tests/test_playcheck.py", "tests/test_production.py", "tests/test_replies.py",
     "tests/test_bridge.py", "tests/test_python_setup.py", "tests/test_browser_setup.py",
     "tests/test_first_run.py", "tests/test_progress.py", "tests/test_ledger_flow.py",
-    "tests/test_daily.py",
+    "tests/test_daily.py", "tests/test_archive.py", "tests/test_mail_guard.py",
 }
 PRIVATE = re.compile(
     r"/(?:Users|home)/[^/\s]+/|[A-Z]:\\Users\\|"
     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)1[3-9]\d{9}(?!\d)|"
     r"(?<!\d)\d{17}[0-9X](?!\d)|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
-    r"(?:gh[pousr]_|github_pat_)[a-z0-9_]{20,}|[0-9a-f]{32,}", re.I
+    r"(?:gh[pousr]_|github_pat_)[a-z0-9_]{20,}|[0-9a-f]{32,}|"
+    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|SUB-[0-9]{4,}|opengame\.io/g/[a-z0-9_-]+", re.I
 )
 
 
@@ -134,6 +135,7 @@ def main():
     install = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(install)
     files = {name: read(NAME + "/" + name) for name in sorted(install.FILES)}
+    bundle = {name: read(name) for name in EXTRAS}
     manifest = sums(files)
     path = SOURCE / install.MANIFEST
     if not args.check:
@@ -144,7 +146,6 @@ def main():
     sources = {NAME + "/" + key: value for key, value in checked.items()}
     skill = archive(sources)
     isolated_install(skill)
-    bundle = {name: read(name) for name in EXTRAS}
     bundle.update(sources)
     bundle[NAME + ".zip"] = skill
     assets = {NAME + ".zip": skill, PREFIX + ".zip": archive(bundle, PREFIX + "/"),

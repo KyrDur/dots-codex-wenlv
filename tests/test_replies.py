@@ -112,8 +112,11 @@ class ReplyChecks(unittest.TestCase):
         self.assertEqual(self.base["query_from"], until - 86400)
         item = self.item()
         item["received"] -= 86400
-        self.assertEqual(len(self.scan(item)["outstanding"]), 1)
+        # Keep the first scan at the inclusive boundary even if the CLI crosses a second.
+        self.scan(dict(item, received=item["received"] - 1), through=until, ok=False)
+        self.assertEqual(len(self.scan(item, through=until)["outstanding"]), 1)
         self.base = self.command("status")
+        self.assertEqual(self.base["query_from"], item["received"])
         self.assertEqual(len(self.scan(item)["outstanding"]), 1)
 
     def test_payload_minimization(self):

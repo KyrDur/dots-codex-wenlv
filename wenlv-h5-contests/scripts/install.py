@@ -21,7 +21,7 @@ FILES = {
     "scripts/connect.py", "scripts/bridge.py", "scripts/browser_setup.py", "scripts/python_setup.py",
     "scripts/check.py", "scripts/ledger.py", "scripts/profile.py", "scripts/read_page.py",
     "scripts/fill_form.py", "scripts/production.py", "scripts/replies.py",
-    "scripts/playcheck.py", "scripts/install.py", "scripts/delivery.py",
+    "scripts/progress.py", "scripts/playcheck.py", "scripts/install.py", "scripts/delivery.py",
     "references/contest.md", "references/setup.md", "references/ledger.md",
     "references/submit.md", "references/replies.md", "references/production.md",
     "references/playcheck.md", "references/dispatch.md", "references/login.md",

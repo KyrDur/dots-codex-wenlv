@@ -56,6 +56,86 @@ class ProductionTests(unittest.TestCase):
         data.write_text(json.dumps(self.request_data), encoding="utf-8")
         return self.go("request", self.job, str(data))
 
+    def deliver_source_copy(self):
+        self.request()
+        token = self.go("claim", self.job)["token"]
+        proof = self.base / (self.job + "-evidence")
+        proof.mkdir()
+        result = subprocess.run([sys.executable, "-I", "-B", str(self.asset), "--root",
+                                 str(self.root), "probe"], capture_output=True, check=True, timeout=30)
+        self.assertEqual(json.loads(result.stdout), self.go("probe"))
+        self.assertEqual(self.asset.read_bytes(), SCRIPT.read_bytes())
+        observed = proof / "probe.json"
+        observed.write_bytes(result.stdout)
+        report = self.base / "audit.json"
+        report.write_bytes(production.encoded(dict(
+            scores=production.LIMITS, basis=dict.fromkeys(production.LIMITS, observed.name),
+            reviewer=self.id(), review_mode="self", blockers=[], fixes=[],
+            playthrough=dict(environment=sys.version, path="production.py probe", complete=True,
+                             artifact=SCRIPT.name, sha256=hashlib.sha256(self.asset.read_bytes()).hexdigest(),
+                             evidence=observed.name))))
+        self.go("review", self.job, token, str(report), str(self.work), str(proof))
+        return self.go("deliver", self.job, token)
+
+    def test_recover_accepted_handoff_read_only_after_restart(self):
+        self.initialize()
+        self.request_data["threshold"] = 93
+        delivery = self.deliver_source_copy()
+        self.assertEqual([], self.go("handoff")["handoffs"])
+        with self.assertRaisesRegex(ValueError, "验收记录"):
+            self.go("handoff", self.job)
+        pin = delivery["delivery_sha256"]
+        record = self.go("accept", self.job, pin)["handoff"]
+        self.assertEqual("check_mandate", record["next"])
+        self.assertEqual(record, self.go("accept", self.job, pin)["handoff"])
+        self.assertEqual(1, self.go("probe")["accepted_count"])
+        self.assertEqual(record["production_status"], "accepted")
+        self.assertEqual(record["acceptance_status"], "accepted")
+        self.assertEqual(record["event_key"], self.request_data["event_key"])
+        self.assertEqual(record["order"], self.job)
+        self.assertEqual(record["accepted_at"], self.go("status", self.job)["accepted_at"])
+        self.assertEqual(record["threshold"], 93)
+        self.assertEqual(record["version"], 1)
+        self.assertEqual(record["production_score"], delivery["manifest"]["total"])
+        self.assertEqual(record["delivery_sha256"], pin)
+        before = self.db.read_bytes(), self.db.stat().st_mtime_ns
+        # Losing the command response must not lose an accepted version.
+        proc = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--root", str(self.root),
+                               "handoff"], capture_output=True, check=True, timeout=30)
+        self.assertEqual([record], json.loads(proc.stdout)["handoffs"])
+        for scope, action in (("production", "deliver_to_owner"), ("single", "reconcile_submission"),
+                              ("continuous", "reconcile_continuous")):
+            state = self.go("handoff", self.job, "--scope", scope)
+            self.assertEqual([dict(record, scope=scope, next=action)], state["handoffs"])
+            self.assertFalse(state["grants_outbound"] or state["grants_schedule"])
+            self.assertFalse(record["grants_outbound"] or record["grants_schedule"])
+        with self.assertRaisesRegex(ValueError, "单场"):
+            self.go("handoff", "--scope", "single")
+        self.assertEqual(before, (self.db.read_bytes(), self.db.stat().st_mtime_ns))
+        self.go("stop")
+        paused = self.go("handoff", "--scope", "continuous")
+        self.assertTrue(paused["stopped"])
+        self.assertEqual("stopped", paused["handoffs"][0]["next"])
+        self.assertTrue(self.go("probe")["stopped"])
+
+    def test_damaged_accepted_file_blocks_only_its_original_order(self):
+        self.initialize()
+        first = self.job
+        delivery = self.deliver_source_copy()
+        self.go("accept", self.job, delivery["delivery_sha256"])
+        self.job += "-second"
+        self.request_data["event_key"] = self.job
+        second = self.deliver_source_copy()
+        self.go("accept", self.job, second["delivery_sha256"])
+        path = Path(delivery["directory"]) / "files" / SCRIPT.name
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "实物已变"):
+            self.go("handoff", first)
+        state = self.go("handoff", "--scope", "continuous")
+        self.assertEqual([first], [e["order"] for e in state["blocked"]])
+        self.assertEqual([self.job], [e["order"] for e in state["handoffs"]])
+        self.assertEqual(2, self.go("probe")["accepted_count"])
+
     def test_snapshot_copies_exact_bytes(self):
         dest = self.base / "copy"
         raw = SCRIPT.read_bytes()
@@ -186,7 +266,7 @@ class ProductionTests(unittest.TestCase):
     def test_probe_and_all_other_commands_never_create_missing_queue(self):
         job, path = self.job, str(self.asset)
         commands = [
-            ("list",), ("status", job), ("request", job, path), ("claim", job),
+            ("list",), ("handoff",), ("status", job), ("request", job, path), ("claim", job),
             ("renew", job, job), ("review", job, job, path, path, path),
             ("deliver", job, job), ("verify", job), ("accept", job, job),
             ("return", job, job, job), ("stop",), ("resume", "--confirmed"),
@@ -278,10 +358,11 @@ class ProductionTests(unittest.TestCase):
             with patch.object(sqlite3, "connect", wraps=connect) as opened:
                 self.assertTrue(self.go("probe")["in_flight"])
                 self.assertFalse(self.go("list")["stopped"])
+                self.assertEqual([], self.go("handoff")["handoffs"])
                 self.assertEqual(self.job, self.go("status", self.job)["id"])
                 with self.assertRaisesRegex(ValueError, "没有已交付"):
                     self.go("verify", self.job)
-                self.assertEqual(4, opened.call_count)
+                self.assertEqual(5, opened.call_count)
                 for call in opened.call_args_list:
                     self.assertEqual(self.db.as_uri()+"?mode=ro", call.args[0])
                     self.assertTrue(call.kwargs["uri"])

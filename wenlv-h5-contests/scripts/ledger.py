@@ -19,7 +19,13 @@ from urllib.parse import urlsplit
 import uuid
 
 STAGES = ("registration", "submission")
-RESULTS = ("unknown", "sent", "registered", "submitted", "received", "rejected", "bounced")
+WEB_ACTIONS = ("deploy", "submit", "publish")
+# Ordered only for compact display. Submission, receipt and publication are
+# independent facts. Never infer one from a higher-ranked observation.
+WEB_RESULTS = ("deployed", "under_review", "approved", "entry_registered",
+               "submitted", "received", "published", "rejected")
+RESULTS = ("unknown", "sent", "registered", "bounced") + WEB_RESULTS
+WAITS = {"login": 0, "device": -2}
 SCHEMA = """
 CREATE TABLE binding(owner TEXT, account TEXT, stopped INTEGER DEFAULT 0);
 CREATE TABLE projects(
@@ -47,7 +53,7 @@ def encoded(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def cli():
+def cli(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", required=True, type=Path, help="当前用户已初始化的私有绝对目录")
     parser.add_argument("--account-sha256", required=True, help="由当前登录账号独立计算的 SHA256")
@@ -70,9 +76,11 @@ def cli():
     command("release", "主动释放租约", lease=True)
     p = command("checkpoint", "记录进度，可释放租约并等待", lease=True)
     p.add_argument("--note", required=True)
-    p.add_argument("--wait-until", help="含时区的 ISO 8601 时间、login 或 manual")
+    p.add_argument("--wait-until", help="含时区的 ISO 8601 时间、login、device 或 manual")
+    p.add_argument("--reminder-key", help="登录或设备验证本轮的稳定非敏感标识，仅预留首次提醒")
     p = command("session", "经办方实查同一页面后登记本次登录证据", stage=True, lease=True)
     p.add_argument("--digest",required=True,help="本阶段已冻结的内容摘要")
+    p.add_argument("--action", choices=WEB_ACTIONS, help="多步网页投稿必须指定本次实际动作")
     p.add_argument("--evidence",type=Path,required=True,help="本机私有的脱敏核对记录")
     p = command("freeze", "冻结本阶段全部文件和唯一目标", stage=True, lease=True)
     p.add_argument("--channel", choices=("web", "email"), required=True)
@@ -85,12 +93,14 @@ def cli():
         p.add_argument("--digest", required=True, help="freeze 返回的完整摘要")
         if name == "authorize":
             p.add_argument("--approval", required=True, help="可追溯的用户授权消息标识")
+        else:
+            p.add_argument("--action", choices=WEB_ACTIONS, help="多步网页投稿必须指定本次实际动作")
     p = command("reconcile", "登记只读核对所得证据和结果", stage=True)
     p.add_argument("--attempt", required=True)
     p.add_argument("--result", required=True, choices=RESULTS)
     p.add_argument("--source", help="可回查的服务端记录标识")
     p.add_argument("--evidence", type=Path, help="服务端凭证原件文件")
-    a = parser.parse_args()
+    a = parser.parse_args(argv)
     if a.key is not None:
         a.key = clean("".join(unicodedata.normalize("NFKC", a.key).casefold().split()))
     return a
@@ -143,16 +153,20 @@ def hash_stream(src, out=None):
     return digest.hexdigest(), size
 
 
-def verify(home, manifest):
+def verify_snapshot(home, item):
     root = home / "ledger-files"
     private(root, True)
+    path = Path(item["path"])
+    require(path.resolve(strict=True) == path and path.parent.parent == root, "材料越界")
+    private(path.parent, True)
+    private(path)
+    with path.open("rb") as src:
+        require(hash_stream(src) == (item["sha256"], item["bytes"]), "材料已变动，禁止执行")
+
+
+def verify(home, manifest):
     for item in manifest["files"] + [manifest["review"]] + ([manifest["delivery"]] if "delivery" in manifest else []):
-        path = Path(item["path"])
-        require(path.resolve(strict=True) == path and path.parent.parent == root, "材料越界")
-        private(path.parent, True)
-        private(path)
-        with path.open("rb") as src:
-            require(hash_stream(src) == (item["sha256"], item["bytes"]), "材料已变动，禁止执行")
+        verify_snapshot(home, item)
     review_check(manifest)
 
 
@@ -178,24 +192,14 @@ def review_check(manifest):
     require(all(record["checks"].get(k) is True for k in checks), "赛事、署名、签署或资料未核实")
     require(bool(clean(record["basis"])), "缺核对依据")
     if manifest["stage"]=="submission":
-        from delivery import validate
+        from delivery import validate_submission
         require("delivery" in manifest,"缺少制作验收记录")
         score,threshold = record["score"], record["threshold"]
         require(type(score) in (float,int) and type(threshold) in (float,int) and
                 85 <= threshold <= score <= 100, "质量验收未通过")
         require(bool(clean(record["playthrough"])) and record["work"] in files, "缺实玩复测或正式作品")
 
-        pack=json.loads(Path(manifest["delivery"]["path"]).read_text(encoding="utf-8"))
-        checked=validate(pack,manifest["key"],record["delivery_sha256"],record["version"],threshold)
-        require(checked["threshold"]==threshold and checked["total"]==score
-                and checked["order"]==record["order"], "分数、门槛或工单错误")
-        mapped=record["production_files"]
-        require(isinstance(mapped,dict) and mapped.get(record["work"])==checked["artifact"]
-                and all(files[k]==checked["files"][v]["sha256"] for k,v in mapped.items()),
-                "拟交文件与验收版本不符")
-        # An approved file cannot be swapped out under its original name.
-        require(all(files[k]==v["sha256"] for k,v in checked["files"].items() if k in files),
-                "同名文件已更换")
+        validate_submission(manifest, record, files)
 
 
 def deadline(value):
@@ -220,6 +224,131 @@ def target(a):
         require(url.scheme == "https" and url.hostname and url.username is None and "\\" not in value,
                 "须为无嵌入账号的 HTTPS 表单网址")
     return value
+
+
+def bind_plan(manifest):
+    """Only the frozen review can opt in to additional external actions."""
+    review = json.loads(Path(manifest["review"]["path"]).read_text(encoding="utf-8"))
+    if "actions" in review:
+        plan = review["actions"]
+        require(manifest["channel"] == "web" and manifest["stage"] == "submission"
+                and isinstance(plan, list) and plan and plan[0] == "deploy"
+                and all(step in WEB_ACTIONS for step in plan) and len(plan) == len(set(plan)),
+                "多步交件只支持网页投稿，以 deploy 开始，每种动作最多一次")
+        manifest["actions"] = plan
+    if "device_required" in review:
+        require(type(review["device_required"]) is bool, "设备验证标志必须为布尔值")
+        if review["device_required"]:
+            require(manifest["channel"] == "web", "设备验证仅适用网页")
+            manifest["device_required"] = True
+
+
+def next_step(actions, facts):
+    """An attempt blocks its own replay even if its response was lost."""
+    if "rejected" in facts:
+        return None
+    done = {"deploy": {"deployed", "approved"}, "submit": {"submitted", "received"},
+            "publish": {"published"}}
+    for step, record in actions.items():
+        if record["attempt"]:
+            # A late proof from a previous attempt cannot resolve this attempt.
+            observed = set(record["milestones"])
+            if not observed & done[step]:
+                return None
+            if "under_review" in observed and not observed & {"approved", "published"}:
+                return None
+            continue
+        # Some platforms register entries while deploying, before publication.
+        if facts & done[step]:
+            continue
+        if step == "publish" and "approved" not in facts:
+            return None
+        if step == "submit" and "entry_registered" in facts:
+            return None  # Registration without an explicit submission needs clarification.
+        return step
+    return None
+
+
+def progress(sql, row, manifest, verify_home=None):
+    """Fold append-only events from the existing ledger without a second store."""
+    steps = {step: dict(action=step, attempt=None, result=None, source=None, milestones=[])
+             for step in manifest["actions"]}
+    attempts, facts, source = {}, set(), None
+    for item in sql("SELECT event,detail FROM history WHERE key=? AND stage=? "
+                    "AND event IN ('begin','reconcile') ORDER BY id", (row["key"], row["stage"])):
+        detail = json.loads(item["detail"])
+        step, attempt = detail["action"], detail["attempt"]
+        current = steps[step]
+        if item["event"] == "begin":
+            require(detail["digest"] == row["digest"] and not current["attempt"]
+                    and attempt not in attempts, "多步执行记录与原单不符")
+            attempts[attempt] = step
+            current.update(attempt=attempt, result="unknown")
+            continue
+        require(attempts.get(attempt) == step, "核验记录与动作不符")
+        if detail.get("source"):
+            require(not source or source == detail["source"], "官方记录标识冲突")
+            source = current["source"] = detail["source"]
+        result = detail["result"]
+        if result != "unknown":
+            if verify_home is not None:
+                verify_snapshot(verify_home, detail["evidence"])
+            facts.add(result)
+            if result not in current["milestones"]:
+                current["milestones"].append(result)
+                current["milestones"].sort(key=WEB_RESULTS.index)
+            if current["result"] == "unknown" or WEB_RESULTS.index(result) > WEB_RESULTS.index(current["result"]):
+                current.update(result=result, evidence=detail["evidence"])
+    require(row["attempt"] == next(reversed(attempts), None), "原动作记录不完整，禁止重复办理")
+    return dict(actions=list(steps.values()), milestones=[r for r in WEB_RESULTS if r in facts],
+                next_action=next_step(steps, facts), source=source)
+
+
+def reconcile(a, sql, event, row):
+    require(row and row["attempt"], "未找到对应动作")
+    pair = (a.key, a.stage)
+    manifest = json.loads(row["manifest"])
+    flow = progress(sql, row, manifest) if "actions" in manifest else None
+    detail = dict(attempt=a.attempt, result=a.result)
+    if flow:
+        step = next((r["action"] for r in flow["actions"] if r["attempt"] == a.attempt), None)
+        require(step and (a.result == "unknown" or a.result in WEB_RESULTS), "动作或平台状态不符")
+        require(not a.source or not flow["source"] or a.source == flow["source"], "须沿用原官方记录标识")
+        detail["action"] = step
+    else:
+        require(row["attempt"] == a.attempt, "未找到对应动作")
+    if a.result != "unknown" or a.source or a.evidence:
+        require(a.source and a.evidence, "须提供服务端记录标识和原始凭证")
+        detail["source"] = clean(a.source)
+        require(a.evidence.is_file() and not a.evidence.is_symlink(), "须提供普通文件原件")
+        with a.evidence.open("rb") as stream:
+            proof_hash, size = hash_stream(stream)
+        for item in sql("SELECT detail FROM history WHERE key=? AND stage=? AND event='reconcile'", pair):
+            prev = json.loads(item["detail"])
+            if all(prev.get(k) == v for k, v in detail.items()) and prev.get("evidence", {}).get("sha256") == proof_hash:
+                return dict(key=a.key, stage=a.stage, event=a.cmd, attempt=a.attempt,
+                            result=row["result"], duplicate=True)
+    if not flow:
+        valid = {"unknown": {"unknown","sent","registered","submitted","received","rejected","bounced"},
+                 "sent": {"registered","submitted","received","rejected","bounced"},
+                 "registered": {"received", "rejected", "bounced"},
+                 "submitted": {"received", "rejected", "bounced"}, "received": {"rejected"}}
+        require(a.result in valid.get(row["result"], set()), "不允许该状态变更")
+        require(a.result != ("registered" if a.stage == "submission" else "submitted"), "结果与阶段不符")
+        if a.result == "sent":
+            require(manifest["channel"] == "email", "仅邮件可记录为已发")
+    if "source" in detail:
+        proof = snapshot(a.home, a.evidence)
+        require((proof["sha256"], proof["bytes"]) == (proof_hash, size), "凭证发生变化")
+        detail["evidence"] = proof
+    report = event(**detail)
+    result = a.result
+    if flow:
+        latest = progress(sql, row, manifest)
+        result = (latest["milestones"] or ["unknown"])[-1]
+        report.update(observed=a.result, result=result, milestones=latest["milestones"])
+    sql("UPDATE stages SET result=? WHERE key=? AND stage=?", (result, *pair))
+    return report
 
 
 def run(a):
@@ -277,7 +406,13 @@ def execute(a, sql, owner, stopped):
             item.pop("lease_hash")
             item["stages"] = []
             for s in sql("SELECT * FROM stages WHERE key=? ORDER BY stage", (p["key"],)):
-                item["stages"].append({**dict(s), "manifest": json.loads(s["manifest"])})
+                stage_item = dict(s, manifest=json.loads(s["manifest"]))
+                if "actions" in stage_item["manifest"]:
+                    flow = progress(sql, s, stage_item["manifest"])
+                    if stopped or p["stopped"] or p["wait_until"] is not None:
+                        flow["next_action"] = None
+                    stage_item.update(flow)
+                item["stages"].append(stage_item)
             rows.append(item)
         history = [dict(r, detail=json.loads(r["detail"])) for r in sql(
             "SELECT * FROM history" + (" WHERE key=? OR key IS NULL" if key else "") + " ORDER BY id", params)]
@@ -291,7 +426,9 @@ def execute(a, sql, owner, stopped):
             sql("UPDATE projects SET stopped=1 WHERE key=?", params)
         if cmd == "stop":
             sql("UPDATE projects SET lease_hash=NULL,expires=NULL" + where, params)
-            sql("UPDATE stages SET approval=NULL WHERE attempt IS NULL" + (" AND key=?" if key else ""), params)
+            # Revoke unused parts of a multi-action approval even after deployment.
+            # Historic authorizations and all attempts remain in the audit log.
+            sql("UPDATE stages SET approval=NULL" + where, params)
         return event()
     if cmd == "add":
         require(not stopped and not project, "已停止或赛事已存在")
@@ -300,31 +437,18 @@ def execute(a, sql, owner, stopped):
     pair = (key, stage)
     s = sql("SELECT * FROM stages WHERE key=? AND stage=?", pair).fetchone()
     if cmd == "reconcile":
-        require(s and s["attempt"] == a.attempt, "未找到对应动作")
-        prior = s["result"]
-        valid = {"unknown": set(RESULTS), "sent": {"registered","submitted","received","rejected","bounced"},
-                 "registered": {"received", "rejected", "bounced"},
-                 "submitted": {"received", "rejected", "bounced"}, "received": {"rejected"}}
-        require(a.result in valid.get(prior, set()), "不允许该状态变更")
-        require(a.result != ("registered" if stage == "submission" else "submitted"), "结果与阶段不符")
-        if a.result=="sent":
-            require(json.loads(s["manifest"])["channel"]=="email","仅邮件可记录为已发")
-        proof = {}
-        if a.result != "unknown" or a.source or a.evidence:
-            require(a.source and a.evidence, "须提供服务端记录标识和原始凭证")
-            proof = {"source": clean(a.source), "evidence": snapshot(a.home, a.evidence)}
-        sql("UPDATE stages SET result=? WHERE key=? AND stage=?", (a.result, *pair))
-        return event(attempt=a.attempt, result=a.result, **proof)
+        return reconcile(a, sql, event, s)
     require(not stopped and not project["stopped"], "已停止")
     wait = project["wait_until"]
     # 登录等待允许原任务重新领用检查，不能直接授权、交件或解除停止。
-    require(wait is None or (wait == 0 and cmd == "claim") or 0 < wait <= now, "尚在等待")
+    require(wait is None or (wait in WAITS.values() and cmd == "claim") or 0 < wait <= now, "尚在等待")
     if cmd == "claim":
         require(1 <= a.ttl <= 3600 and (project["expires"] or 0) <= now, "租约有效或有效期超出范围")
         token = secrets.token_hex(24)
         sql("UPDATE projects SET lease_hash=?,expires=?,wait_until=NULL WHERE key=?",
             (hashlib.sha256(token.encode()).hexdigest(), now + a.ttl, key))
-        return {**event(expires=now + a.ttl), "lease": token}
+        followup = {"resume_check": name for name, code in WAITS.items() if wait == code}
+        return {**event(expires=now + a.ttl, **followup), "lease": token}
 
     def check_lease():
         require((project["expires"] or 0) > time.time() and hmac.compare_digest(
@@ -333,14 +457,25 @@ def execute(a, sql, owner, stopped):
     if cmd != "authorize":
         check_lease()
     if cmd in ("checkpoint", "release"):
-        until = deadline(a.wait_until) if cmd == "checkpoint" else None
+        until, reminder = None, {}
+        if cmd == "checkpoint":
+            until = WAITS[a.wait_until] if a.wait_until in WAITS else deadline(a.wait_until)
+            if getattr(a, "reminder_key", None) is not None:
+                require(a.wait_until in WAITS, "仅在等待登录或设备验证时预留提醒")
+                token = hashlib.sha256(encoded([a.wait_until, clean(a.reminder_key)]).encode()).hexdigest()
+                seen = any(json.loads(r["detail"]).get("reminder_hash") == token for r in sql(
+                    "SELECT detail FROM history WHERE key=? AND event='checkpoint'", params))
+                reminder = {"reminder_hash": token, "notify_once": not seen}
         if cmd == "release" or until is not None:
             sql("UPDATE projects SET lease_hash=NULL,expires=NULL WHERE key=?", params)
         if cmd == "release":
             return event()
         sql("UPDATE projects SET note=?,wait_until=? WHERE key=?", (clean(a.note), until, key))
-        return event(note=a.note, wait_until=until)
-    require(not s or not s["attempt"], "该阶段已锁定，仅可只读核对")
+        return event(note=a.note, wait_until=until, **reminder)
+    action = getattr(a, "action", None)
+    if s and s["attempt"]:
+        require(cmd != "freeze" and "actions" in json.loads(s["manifest"]),
+                "该阶段已锁定，仅可只读核对")
     other = sql("SELECT stage,result FROM stages WHERE key=? AND stage<>?", pair).fetchone()
     if stage == "submission":
         require(not other or other["result"] in ("registered", "received"), "报名尚未确认")
@@ -358,6 +493,7 @@ def execute(a, sql, owner, stopped):
         manifest["review"]=snapshot(a.home,a.review)
         require(len(set(f.name.casefold() for f in a.file)) == len(a.file), "材料重名")
         manifest["files"] = [snapshot(a.home, f) for f in a.file]
+        bind_plan(manifest)
         verify(a.home,manifest)
         check_lease()
         body = encoded(manifest)
@@ -368,9 +504,31 @@ def execute(a, sql, owner, stopped):
     manifest = json.loads(s["manifest"])
     require((manifest["owner_id"], manifest["key"], manifest["stage"]) == (owner, key, stage), "清单归属不匹配")
     verify(a.home, manifest)
+    if "actions" in manifest:
+        flow = progress(sql, s, manifest, verify_home=a.home)
+        require(flow["next_action"], "无可执行的下一步，请核对原动作，禁止重试")
+        if cmd != "authorize":
+            require(action == flow["next_action"], "须按冻结的顺序办理，禁止重复或跳步")
+    else:
+        require(not action, "原单未授权多步外发")
+    action_field = {"action": action} if action else {}
     if cmd == "session":
         require(manifest["channel"]=="web" and a.evidence.stat().st_size<=65536, "仅供网页操作，记录须小于 64 KiB")
         observation=json.loads(a.evidence.read_text(encoding="utf8"))
+        # An explicit device checkpoint remains pending across claims and restarts.
+        needs_device = manifest.get("device_required", False)
+        for row in sql("SELECT event,detail FROM history WHERE key=? "
+                       "AND event IN ('session','checkpoint') ORDER BY id DESC", params):
+            prior = json.loads(row["detail"])
+            if row["event"] == "session" and prior.get("device_verified") is True:
+                break
+            if row["event"] == "checkpoint" and prior.get("wait_until") == WAITS["device"]:
+                needs_device = True
+                break
+        device = observation.get("device_verified", not needs_device)
+        require(device is True, "缺少本次设备验证，按原会话续办")
+        if "device_verified" in observation:
+            action_field["device_verified"] = observation.pop("device_verified")
         require(set(observation)=={"seen_at","target","account_matches","original_verified","history_clear","source_ref"}
                 and observation["target"]==manifest["target"]
                 and all(observation[k] is True for k in ("account_matches","original_verified","history_clear"))
@@ -378,9 +536,11 @@ def execute(a, sql, owner, stopped):
                 and re.fullmatch("[a-f0-9]{64}",observation["source_ref"]),
                 "登录、原稿、历史或核验时间有误")
         check_lease()
-        return event(digest=s["digest"],lease_hash=project["lease_hash"],**observation)
+        return event(digest=s["digest"],lease_hash=project["lease_hash"],**action_field,**observation)
     if cmd == "authorize":
         approval = clean(a.approval)
+        if approval == s["approval"]:
+            return dict(key=key, stage=stage, event=cmd, approval=approval, duplicate=True)
         require(not sql("SELECT 1 FROM history WHERE key=? AND stage=? AND event='authorize' AND detail=?",
                         (*pair, encoded({"approval": approval}))).fetchone(), "请取得新的明确授权")
         sql("UPDATE stages SET approval=? WHERE key=? AND stage=?", (approval, *pair))
@@ -391,11 +551,13 @@ def execute(a, sql, owner, stopped):
         evidence=sql("SELECT detail FROM history WHERE key=? AND stage=? AND event='session' ORDER BY id DESC LIMIT 1",pair).fetchone()
         observed=json.loads(evidence[0]) if evidence else {}
         require(observed.get("digest")==s["digest"] and observed.get("lease_hash")==project["lease_hash"]
+                and observed.get("action") == action
+                and (not manifest.get("device_required") or observed.get("device_verified") is True)
                 and 0 <= time.time()-observed["seen_at"] <= 300, "请经办方实查本次登录和原稿")
     check_lease()
     attempt = uuid.uuid4().hex
-    sql("UPDATE stages SET attempt=?,result='unknown' WHERE key=? AND stage=?", (attempt, *pair))
-    return {**event(attempt=attempt, digest=a.digest, result="unknown"), **manifest}
+    sql("UPDATE stages SET attempt=?,result=coalesce(result,'unknown') WHERE key=? AND stage=?", (attempt, *pair))
+    return {**event(attempt=attempt, digest=a.digest, result="unknown", **action_field), **manifest}
 
 
 if __name__ == "__main__":

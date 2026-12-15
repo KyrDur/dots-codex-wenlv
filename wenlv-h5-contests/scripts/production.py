@@ -19,6 +19,12 @@ from urllib.parse import urlsplit
 LIMITS = dict(visual=25, interaction=25, culture=20, stability=20, delivery=10)
 LEASE = 7200
 IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+HANDOFF_NEXT = {
+    "resolve": "check_mandate",
+    "production": "deliver_to_owner",
+    "single": "reconcile_submission",
+    "continuous": "reconcile_continuous",
+}
 # Closing a separate header reader can release SQLite's process-wide POSIX
 # locks. Keep these checks and connections together within this process.
 QUEUE_LOCK = threading.Lock()
@@ -187,7 +193,8 @@ def probe(path):
     """Inspect the original queue without opening a writer or creating a directory."""
     root = queue_root(path)
     location = digest(os.fsencode(root))
-    missing = dict(initialized=False, stopped=None, in_flight=None, location_sha256=location)
+    missing = dict(initialized=False, stopped=None, in_flight=None, accepted_count=None,
+                   location_sha256=location)
     try:
         db = queue_path(root)
     except FileNotFoundError:
@@ -203,7 +210,7 @@ def probe(path):
         ).fetchone()
         require(os.path.samestat(info, db.lstat()), "制作库已更换，请核查原任务")
         return dict(initialized=True, stopped=bool(stopped), in_flight=bool(pending),
-                    order_count=total, location_sha256=location,
+                    order_count=total, accepted_count=total-pending, location_sha256=location,
                     local_db_id=digest(encoded([location, info.st_dev, info.st_ino])))
 
 
@@ -334,6 +341,49 @@ def verify(root, row, vr):
                 directory=str(version), manifest=doc)
 
 
+def handoff_record(row, vr, checked, scope, stopped):
+    """Rebuild the handoff from verified production data, never from a cached task reply."""
+    brief = json.loads(row["brief"])
+    validate_request(brief)
+    doc = checked["manifest"]
+    total, issues = score(brief, doc["review"], doc["files"], doc["evidence"])
+    require(not issues and not doc["issues"] and total == doc["total"], "已验收评分与实物不符")
+    require(row["state"] == "accepted" and vr["accepted"] and vr["delivered"]
+            and doc["at"] <= vr["delivered"] <= vr["accepted"], "验收状态或时间不一致")
+    require("".join(unicodedata.normalize("NFKC", brief["event_key"]).casefold().split())
+            == row["event"], "验收赛事不一致")
+    return dict(order=row["id"], event_key=brief["event_key"], version=vr["number"],
+                delivery_sha256=checked["delivery_sha256"], threshold=brief["threshold"],
+                production_score=total, accepted_at=vr["accepted"],
+                production_status="accepted", acceptance_status="accepted", scope=scope,
+                stopped=stopped, next="stopped" if stopped else HANDOFF_NEXT[scope],
+                grants_outbound=False, grants_schedule=False)
+
+
+def handoffs(cx, root, args, stopped):
+    # An accepted order can be old, submitted, or still waiting for its first handoff.
+    # Only the original Dot's ledger can distinguish these cases.
+    require(args.scope != "single" or args.id, "单场参赛须指定原工单编号")
+    if args.id is not None:
+        require(IDENTIFIER.fullmatch(args.id), "工单编号格式异常")
+        rows = cx.execute("SELECT * FROM orders WHERE id=?", (args.id,)).fetchall()
+        require(rows and rows[0]["state"] == "accepted", "没有该工单的验收记录")
+    else:
+        rows = cx.execute("SELECT * FROM orders WHERE state='accepted' ORDER BY created, id")
+    records, blocked = [], []
+    for row in rows:
+        vr = latest(cx, row["id"])
+        try:
+            checked = verify(root, row, vr)
+            records.append(handoff_record(row, vr, checked, args.scope, stopped))
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            if args.id is not None:
+                raise
+            blocked.append(dict(order=row["id"], reason=str(exc)))
+    return dict(stopped=stopped, scope=args.scope, handoffs=records, blocked=blocked,
+                grants_outbound=False, grants_schedule=False)
+
+
 def execute(cx, root, args):
     action = args.action
     now = int(time.time())
@@ -348,6 +398,8 @@ def execute(cx, root, args):
     if action == "list":
         return dict(stopped=stopped, orders=[summary(r, latest(cx,r["id"]), now)
                     for r in cx.execute("SELECT * FROM orders ORDER BY created, id")])
+    if action == "handoff":
+        return handoffs(cx, root, args, stopped)
     job = args.id
     require(IDENTIFIER.fullmatch(job), "工单编号格式异常")
     row = cx.execute("SELECT * FROM orders WHERE id=?", (job,)).fetchone()
@@ -385,12 +437,17 @@ def execute(cx, root, args):
             cx.execute("UPDATE versions SET reason=? WHERE job=? AND number=?",
                        (args.reason, job, vr["number"]))
             state = "revise"
-        else:
+        elif state != "accepted":
             cx.execute("UPDATE versions SET accepted=coalesce(accepted,?) WHERE job=? AND number=?",
                        (now,job,vr["number"]))
             state = "accepted"
-        cx.execute("UPDATE orders SET state=?,updated=? WHERE id=?", (state,now,job))
-        return dict(id=job, state=state, delivery_sha256=args.sha256)
+        if state != row["state"]:
+            cx.execute("UPDATE orders SET state=?,updated=? WHERE id=?", (state,now,job))
+        result = dict(id=job, state=state, delivery_sha256=args.sha256)
+        if state == "accepted":
+            row = cx.execute("SELECT * FROM orders WHERE id=?", (job,)).fetchone()
+            result["handoff"] = handoff_record(row, latest(cx, job), checked, "resolve", stopped)
+        return result
     require(state not in ("delivered", "accepted"), "禁止重复交付")
     if action == "claim":
         require(not row["lease"] or row["until"] <= now, "制作中，请勿重复认领")
@@ -447,6 +504,10 @@ def parse(argv):
     p.add_argument("--root",default=os.environ.get("WENLV_PRODUCTION_ROOT","~/.wenlv-production"))
     actions = p.add_subparsers(dest="action",required=True)
     actions.add_parser("probe", help="只读核对制作库、停止状态和在途工单，不创建目录或数据库")
+    handoff = actions.add_parser("handoff", allow_abbrev=False, help="只读复核已验收实物并交回原经办")
+    handoff.add_argument("id", nargs="?", help="省略时核对全部已验收工单，单场参赛须指定")
+    handoff.add_argument("--scope", choices=tuple(HANDOFF_NEXT), default="resolve",
+                         help="按原委托提示后续步骤，不提供外发或排程权限")
     init = actions.add_parser("init", allow_abbrev=False, help="仅首次接入时在空目录新建制作库")
     init.add_argument("--confirmed-new", action="store_true", help="已核实为全新环境，无旧任务")
     for action, names in {
@@ -471,7 +532,7 @@ def run(argv):
         return initialize(root, confirmed_new=args.confirmed_new)
     if getattr(args,"token",None) == "-":
         args.token = sys.stdin.readline().strip()
-    with database(root, write=args.action not in ("list", "status", "verify")) as cx:
+    with database(root, write=args.action not in ("list", "status", "verify", "handoff")) as cx:
         return execute(cx,root,args)
 
 

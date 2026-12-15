@@ -138,8 +138,14 @@ def next_for_dot(result):
         instruction = ("本轮继续查本届官网，核对互动形式、目标赛道现金、报名和交稿期限。"
                        "核实资格、规则、历史、原库和停控后，给 Codex 派第一场合格作品，实玩、复测、验收。"
                        "仅缺上线或交件许可时先交付私有作品。无合格项则回报已查来源和原因。")
-    return dict(scope="find_and_make_once", action=action, instruction=instruction,
-                guide="references/dispatch.md", grants_outbound=False, grants_schedule=False)
+    dot = dict(scope="find_and_make_once", action=action, instruction=instruction,
+               guide="references/dispatch.md", grants_outbound=False, grants_schedule=False)
+    if result["queue"].get("accepted_count"):
+        dot["recovery"] = "scripts/production.py handoff"
+        dot["instruction"] = (
+            "先在原制作库只读运行 production.py handoff，按原委托和唯一台账核对已验收工单，"
+            "已交或结果不明时只查证。验收件不重复派发，单场受阻时继续其他事项。" + instruction)
+    return dot
 
 
 def connect(args, root, info):

@@ -8,8 +8,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "wenlv-h5-contests"
+with patch.object(sys, "path", [str(SOURCE / "scripts")] + sys.path), \
+        patch.object(sys, "dont_write_bytecode", True):
+    import connect
 
 
 class FirstRun(unittest.TestCase):
@@ -45,6 +49,24 @@ class FirstRun(unittest.TestCase):
         self.assertFalse(result["ready"])
         self.assertFalse((self.home / ".wenlv-runtime").exists())
         self.assertFalse((self.home / "uninitialized").exists())
+
+    def test_recovery_precedes_new_dispatch_without_granting_authority(self):
+        for state, ready, pending, action in (
+                ("native_task_required", False, False, "screen_only"),
+                ("previously_verified", False, False, "check_existing"),
+                ("verified", True, True, "review_existing"),
+                ("verified", True, False, "screen_and_dispatch")):
+            with self.subTest(state=state, pending=pending):
+                queue = dict(accepted_count=1, in_flight=pending)
+                result = dict(state=state, ready=ready, queue=queue)
+                dot = connect.next_for_dot(result)
+                self.assertEqual("scripts/production.py handoff", dot["recovery"])
+                self.assertTrue(dot["instruction"].startswith("先在原制作库"))
+                self.assertEqual(dot["action"], action)
+                self.assertEqual("find_and_make_once", dot["scope"])
+                self.assertFalse(dot["grants_outbound"] or dot["grants_schedule"])
+                queue["accepted_count"] = 0
+                self.assertNotIn("recovery", connect.next_for_dot(result))
 
     def test_invalid_manifest_prevents_auto_install(self):
         p = self.root / "SHA256SUMS"

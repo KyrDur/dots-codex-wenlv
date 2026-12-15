@@ -61,3 +61,7 @@ Dot 和 Codex 都先核对本人账号、原任务和指定的制作目录，再
 2. 达标后执行 `python3 -B scripts/production.py accept ID 清单SHA256`。未通过时，在验收前执行 `python3 -B scripts/production.py return ID 清单SHA256 退改原因`，通知同一 Codex 任务续办。成品损坏时用原交付摘要退回。旧版本不能顶替新版本。
 3. `accepted` 仅代表 Dots 已验收制作材料。只将 `files/` 中本届实际需要的文件带入原投稿流程，转移后重新验哈希。内部材料与制作目录均不外发。报名、作品提交和收件状态分别以官方凭证为准。
 4. 全局停止先写原台账，再运行 `python3 -B scripts/production.py stop` 撤销全部制作租约，停止关联的 Codex 执行与调度，逐一回读。制作工具不能停止其他执行端。收到本人新的恢复指令并核清原任务后方可运行 `python3 -B scripts/production.py resume --confirmed`。不得自动恢复。
+
+## 原单接续
+
+`accept` 和只读 `handoff` 都从已验收清单重建交接信息。按[委托范围](dispatch.md)交回经办人。批量读取时个别文件发生变化的工单列入 `blocked`，逐单修复，不影响其他已验收稿件核对。原单重连用相同版本和摘要，不再执行一次交付。

@@ -103,12 +103,12 @@ def notice(sql, args):
     return dict(result, send_once=send_once)
 
 
-def run(argv):
-    args = parse(argv)
+def guarded(args, filename, initialize_db, operate, *, readonly=False):
+    """Run one account-bound transaction. Each channel owns a separate private directory."""
     home = args.home
     if not home.is_absolute() or home.resolve() != home:
         raise ValueError("须使用无链接的绝对目录")
-    path = home / "mail_guard.sqlite3"
+    path = home / filename
     if args.command == "init":
         home.mkdir(mode=0o700, exist_ok=True)
         private(home, directory=True)
@@ -129,7 +129,7 @@ def run(argv):
         private(journal)
     except FileNotFoundError:
         pass
-    readonly = args.command == "status"
+    readonly = readonly or args.command == "status"
     mode = "ro" if readonly else "rw"
     with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=30)) as con:
         con.row_factory = sqlite3.Row
@@ -137,16 +137,20 @@ def run(argv):
         sql("PRAGMA trusted_schema=OFF")
         sql("BEGIN" if readonly else "BEGIN IMMEDIATE")
         if args.command == "init":
-            initialize(sql, args.account_sha256)
+            initialize_db(sql, args.account_sha256)
         if [r[0] for r in sql("SELECT account_sha256 FROM binding")] != [args.account_sha256]:
-            raise ValueError("当前发件账号与防重库绑定不符")
+            raise ValueError("当前账号与防重库绑定不符")
         result = dict(initialized=True, send_once=False)
         if args.command != "init":
-            result.update(notice(sql, args))
+            result.update(operate(sql, args))
         if not os.path.samestat(original, private(path)):
             raise ValueError("防重库已变更，请核实原记录")
         con.commit()
     return result
+
+
+def run(argv):
+    return guarded(parse(argv), "mail_guard.sqlite3", initialize, notice)
 
 
 if __name__ == "__main__":

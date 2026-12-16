@@ -12,6 +12,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import production as prod
 import discovery
+import run_report
 
 BEIJING = timezone(timedelta(hours=8))
 INVALID = (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError, RecursionError)
@@ -133,27 +134,40 @@ def count(rows):
     return {"contests": len({r["jam"] for r in rows}), "works": len(rows)}
 
 
-def build(handoff_dir, production_root, now, search_log=None):
+def build(handoff_dir, production_root, now, search_log=None, run_log=None):
     root = prod.directory(handoff_dir)
     now = moment(now.isoformat())
     gaps = set()
-    sync = None
+    checked = None
     waiting = None
+    watch = None
     try:
         watch = read_record(root / "l4-runs.json")
         if watch["stopped"] is True:
             return {"stopped": True}
         prod.require(watch["stopped"] is False, "停止状态待核")
-        checked = moment(watch["observed_at"])
-        prod.require(checked <= now, "时钟异常")
-        sync = checked.isoformat()
-        if now - checked > timedelta(hours=1):
-            gaps.add("巡检记录已超过一小时")
+        observed = moment(watch["observed_at"])
+        prod.require(observed <= now, "时钟异常")
+        checked = observed
         cases = watch["cases"]
         prod.require(isinstance(cases, list), "事项列表待核")
         waiting = len({c["id"] for c in cases if c["state"] == "WAIT_EVIDENCE"})
     except INVALID:
-        gaps.add("云端巡检记录不完整，请核实原任务停止状态")
+        gaps.add("巡检待核事项不完整" if checked else "云端巡检记录不完整，请核实原任务停止状态")
+
+    # A separate provider export can refresh the report, never override a stop.
+    if run_log is not None:
+        try:
+            watch = read_record(Path(run_log))
+        except INVALID:
+            watch = None
+    runs = run_report.summarize(watch, now)
+    if runs["stopped"]:
+        return {"stopped": True}
+    sync = checked and checked.isoformat()
+    if checked and now - checked > run_report.MAX_AGE and (
+            not runs["schedules"] or runs["observed_at"] != sync):
+        gaps.add("巡检记录已超过一小时")
 
     # Read status and validate the corresponding accepted files in the same snapshot.
     db = prod.queue_root(production_root)
@@ -179,7 +193,7 @@ def build(handoff_dir, production_root, now, search_log=None):
             facts["discovery"] = discovery.summary(discovery.load(search_log), now)
         except INVALID:
             gaps.add("检索记录未核实，候选和初筛结果待核")
-    return dict(stopped=False, as_of=now.isoformat(), synced_at=sync, waiting_evidence=waiting, **facts,
+    return dict(stopped=False, as_of=now.isoformat(), synced_at=sync, waiting_evidence=waiting, runs=runs, **facts,
                 production=dict(states), accepted_today=sum(
                     moment(v["accepted_at"]).date() == now.date() for v in accepted.values()),
                 today=count(today) if entries else None,
@@ -191,6 +205,8 @@ def render(r):
         return "文旅任务已停止，暂停简报。"
     now = moment(r["as_of"])
     lines = [f"**文旅参赛简报 · {now:%m 月 %d 日}**"]
+    if "runs" in r:
+        lines.append(run_report.render(r["runs"]))
     if "discovery" in r:
         lines.append(discovery.render(r["discovery"]))
     if r["entries"]:
@@ -204,7 +220,9 @@ def render(r):
     pending = [f"{label} {r['production'][k]} 件" for k, label in PHASES.items()
                if k != "accepted" and r["production"].get(k)]
     lines.append("，".join([f"今日验收通过 {r['accepted_today']} 件"] + pending) + "。")
-    if r["synced_at"]:
+    runs = r.get("runs", {})
+    same_source = runs.get("schedules") and r["synced_at"] == runs["observed_at"]
+    if r["synced_at"] and (r["waiting_evidence"] or not same_source):
         sync = moment(r["synced_at"])
         wait = r["waiting_evidence"]
         note = f"，{wait} 项待核实" if wait else ""
@@ -218,10 +236,11 @@ def main():
     parser.add_argument("--handoff-dir", required=True, type=Path)
     parser.add_argument("--production-root", required=True, type=Path)
     parser.add_argument("--search-log", type=Path, help="原经办私有检索记录，只读")
+    parser.add_argument("--run-log", type=Path, help="宿主实查运行快照，只读，默认使用交接目录内的 l4-runs.json")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        data = build(args.handoff_dir, args.production_root, datetime.now(BEIJING), args.search_log)
+        data = build(args.handoff_dir, args.production_root, datetime.now(BEIJING), args.search_log, args.run_log)
     except INVALID + (sqlite3.Error,):
         sys.exit("无法核对原制作库或交接目录，请核实数据来源和停止状态。")
     print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else render(data))

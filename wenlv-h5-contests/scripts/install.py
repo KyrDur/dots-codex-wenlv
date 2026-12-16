@@ -23,6 +23,7 @@ FILES = {
     "scripts/fill_form.py", "scripts/production.py", "scripts/replies.py",
     "scripts/progress.py", "scripts/playcheck.py", "scripts/install.py", "scripts/delivery.py",
     "scripts/daily.py", "scripts/discovery.py", "scripts/archive.py", "scripts/mail_guard.py", "scripts/workbook.mjs",
+    "scripts/runtime.py", "scripts/run_report.py", "references/runtime.md",
     "references/contest.md", "references/setup.md", "references/ledger.md",
     "references/submit.md", "references/replies.md", "references/production.md",
     "references/playcheck.md", "references/dispatch.md", "references/login.md", "references/mail.md",

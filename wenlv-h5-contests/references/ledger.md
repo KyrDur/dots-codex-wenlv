@@ -44,7 +44,7 @@ python3 -B scripts/ledger.py --home "$HOME_DIR" --account-sha256 "$ACCOUNT_SHA25
 
 单步交稿、邮件和已有冻结原单保留原格式。新的多步流程仅适用于网页平台的 submission。已有正式网关继续使用原网关，直接复用下列验收和证据规则，不建立并行投递库。
 
-1. 每份新交件保留制作与经办方独立评分。独立实玩原件包含实玩对象的 `game_sha256` 和 `views`，每个视口记录 `complete` 与 `page_errors`。单次实玩可直接记录顶层 `complete`。验收汇总从 `handoff` 的对应项取得工单、版本、交付摘要、制作分及两项已验收状态。加上实玩原件摘要 `acceptance_report_sha256` 和 `independent_acceptance`，后者含五项真实分数 `scores`、总分 `score`、依据 `reason` 和未解决阻断项 `blockers`。每项上限依次为 25、25、20、20、10。两份评分都需达到原门槛，独立验收有阻断不能提交。
+1. 每份新交件保留制作与经办方独立评分。独立实玩原件包含实玩对象的 `game_sha256` 和 `views`，每个视口记录 `complete` 与 `page_errors`。单次实测可直接记录顶层 `complete`。互动应用沿用 `game_sha256` 记录实际交付件的摘要，在规定环境完成核心操作后才可标为完成。验收汇总从 `handoff` 的对应项取得工单、版本、交付摘要、制作分及两项已验收状态。加上实玩原件摘要 `acceptance_report_sha256` 和 `independent_acceptance`，后者含五项真实分数 `scores`、总分 `score`、依据 `reason` 和未解决阻断项 `blockers`。每项上限依次为 25、25、20、20、10。两份评分都需达到原门槛，独立验收有阻断不能提交。
 2. 接收端执行下方命令。直接提交原件时去掉第二行里的部署参数，平台没有最终打包清单时去掉 `--packaging`。平台清单可为含 `files` 数组的 JSON，每项有 `path`、`sha256` 和 `bytes`。把返回的 `review_fields` 原样合并到验收文件 R，保留 `production_score` 和 `independent_score`，此时 `score` 为独立验收分。保留依据原件到最后一步。原单单分格式只与制作分比对。
 
 ```sh

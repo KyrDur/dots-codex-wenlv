@@ -137,7 +137,8 @@ def load(path):
     return result
 
 
-def update_file(dest, source, confirmed_new):
+def update_file(dest, source, confirmed_new, *, combine=merge, report=summary):
+    """Serialize a validated JSON update in an owner-only directory."""
     folder = dest.parent
     info = folder.stat()
     require(not folder.is_symlink() and (not hasattr(os, "getuid") or
@@ -150,8 +151,8 @@ def update_file(dest, source, confirmed_new):
         exists = os.path.lexists(dest)
         require(exists != confirmed_new, "仅核实首次建档后用 --confirmed-new，已有档案不能重建")
         old = load(dest) if exists else None
-        data = merge(old, load(source))
-        result = summary(data)
+        data = combine(old, load(source))
+        result = report(data)
         if data != old:
             with tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False) as out:
                 temp = Path(out.name)

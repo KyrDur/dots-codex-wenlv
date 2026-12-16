@@ -138,6 +138,8 @@ def next_for_dot(result):
         instruction = ("本轮继续查本届官网，核对互动形式、目标赛道现金、报名和交稿期限。"
                        "核实资格、规则、历史、原库和停控后，给 Codex 派第一场合格作品，实玩、复测、验收。"
                        "仅缺上线或交件许可时先交付私有作品。无合格项则回报已查来源和原因。")
+    instruction += ("按 references/contest.md 分组宽搜综合赛与互动应用，先不限定 H5、奖金或赛名。"
+                    "将真实查询、待核赛道、复查时间和未入选原因写入原检索记录。")
     dot = dict(scope="find_and_make_once", action=action, instruction=instruction,
                guide="references/dispatch.md", grants_outbound=False, grants_schedule=False)
     if result["queue"].get("accepted_count"):

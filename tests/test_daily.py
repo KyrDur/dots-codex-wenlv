@@ -64,6 +64,28 @@ class Daily(unittest.TestCase):
         daily.prod.run(["--root", str(self.db), "stop"])
         self.assertEqual(json.loads(self.run_cli().stdout), {"stopped": True})
 
+    @unittest.skipUnless(os.environ.get("WENLV_DISCOVERY_RUN"), "需要真实搜赛增量")
+    def test_search_brief_preserves_counts_and_stop(self):
+        daily.prod.initialize(self.db, confirmed_new=True)
+        path = self.root / "search.json"
+        delta = Path(os.environ["WENLV_DISCOVERY_RUN"])
+        daily.discovery.update_file(path, delta, True, combine=daily.discovery.append,
+                                    report=daily.discovery.summary)
+        before = daily.build(self.folder, self.db, self.now)
+        saved = path.read_bytes()
+        report = daily.build(self.folder, self.db, self.now, path)
+        self.assertEqual(report["today"], before["today"])
+        self.assertEqual(report["cumulative"], before["cumulative"])
+        self.assertEqual(report["discovery"]["last_run"], daily.moment(
+            daily.read_record(delta)["at"]).isoformat())
+        self.assertIn(daily.discovery.render(report["discovery"]), daily.render(report))
+        self.assertEqual(path.read_bytes(), saved)
+        missing = daily.build(self.folder, self.db, self.now, self.root / "missing")
+        self.assertNotIn("discovery", missing)
+        self.assertIn("检索记录未核实", daily.render(missing))
+        daily.prod.run(["--root", str(self.db), "stop"])
+        self.assertEqual(daily.build(self.folder, self.db, self.now, path), {"stopped": True})
+
     def test_links_are_not_read(self):
         path = self.folder / "record"
         try:

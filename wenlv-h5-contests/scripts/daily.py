@@ -11,6 +11,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import production as prod
+import discovery
 
 BEIJING = timezone(timedelta(hours=8))
 INVALID = (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError, RecursionError)
@@ -132,7 +133,7 @@ def count(rows):
     return {"contests": len({r["jam"] for r in rows}), "works": len(rows)}
 
 
-def build(handoff_dir, production_root, now):
+def build(handoff_dir, production_root, now, search_log=None):
     root = prod.directory(handoff_dir)
     now = moment(now.isoformat())
     gaps = set()
@@ -172,7 +173,13 @@ def build(handoff_dir, production_root, now):
     today = [r for r in entries if moment(r["submitted"]).date() == now.date()]
     if not entries:
         gaps.add("未读取到可核实的公开参赛凭据")
-    return dict(stopped=False, as_of=now.isoformat(), synced_at=sync, waiting_evidence=waiting,
+    facts = {}
+    if search_log is not None:
+        try:
+            facts["discovery"] = discovery.summary(discovery.load(search_log), now)
+        except INVALID:
+            gaps.add("检索记录未核实，候选和初筛结果待核")
+    return dict(stopped=False, as_of=now.isoformat(), synced_at=sync, waiting_evidence=waiting, **facts,
                 production=dict(states), accepted_today=sum(
                     moment(v["accepted_at"]).date() == now.date() for v in accepted.values()),
                 today=count(today) if entries else None,
@@ -184,6 +191,8 @@ def render(r):
         return "文旅任务已停止，暂停简报。"
     now = moment(r["as_of"])
     lines = [f"**文旅参赛简报 · {now:%m 月 %d 日}**"]
+    if "discovery" in r:
+        lines.append(discovery.render(r["discovery"]))
     if r["entries"]:
         day, total = r["today"], r["cumulative"]
         lines.append(f"OpenGame 今日可核实投稿 {day['contests']} 场 {day['works']} 件，"
@@ -208,10 +217,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--handoff-dir", required=True, type=Path)
     parser.add_argument("--production-root", required=True, type=Path)
+    parser.add_argument("--search-log", type=Path, help="原经办私有检索记录，只读")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        data = build(args.handoff_dir, args.production_root, datetime.now(BEIJING))
+        data = build(args.handoff_dir, args.production_root, datetime.now(BEIJING), args.search_log)
     except INVALID + (sqlite3.Error,):
         sys.exit("无法核对原制作库或交接目录，请核实数据来源和停止状态。")
     print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else render(data))

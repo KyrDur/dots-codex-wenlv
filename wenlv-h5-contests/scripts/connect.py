@@ -15,6 +15,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "scripts"))
 import install
 import bridge
+import onboarding
 from bridge import private, require
 
 
@@ -22,9 +23,19 @@ def arguments():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cmds = p.add_subparsers(dest="action", required=True)
     cmds.add_parser("reply", help="仅供本次 Codex 任务在 work 目录内执行")
-    for cmd in ("start", "setup", "status", "finish", "play"):
+    for cmd in ("guide", "resume", "start", "setup", "status", "finish", "play"):
         sub = cmds.add_parser(cmd, allow_abbrev=False)
         sub.add_argument("--runtime", type=Path, default=Path.home()/".wenlv-runtime")
+        if cmd in ("guide", "resume"):
+            sub.add_argument("--native-available", action="store_true",
+                             help="Dot 已核实本轮可原生派 Codex，且双方可访问同一个私有目录")
+        if cmd == "guide":
+            intent = sub.add_mutually_exclusive_group()
+            intent.add_argument("--work", action="store_true", help="接通后继续本次找赛与制作委托")
+            intent.add_argument("--verify", action="store_true", help="只核验 Codex 文件回传")
+        if cmd == "resume":
+            sub.add_argument("--ticket", required=True, help="本次首次引导返回的接续凭据")
+            sub.add_argument("--wait-seconds", type=int, default=0, help="原任务内等候 Codex 就绪，最多 300 秒")
         if cmd == "start":
             sub.add_argument("--work", action="store_true",
                              help="本人委托本次找赛和制作时使用。由 Dot 当轮继续，不授予外发或排程权限")
@@ -151,14 +162,105 @@ def next_for_dot(result):
 
 
 def connect(args, root, info):
+    if args.action in ("guide", "resume"):
+        return guided(args, root, info)
     requested = args.action == "start" and getattr(args, "work", False)
     if args.action == "finish" and args.id == active(root):
         place, _ = bridge.location(root, args.id)
         requested = json.loads(bridge.small(place / "pin.json")).get("purpose") == "find_and_make_once"
     result = connect_once(args, root, info)
+    if args.action == "finish" and result["state"] == "missing_dependencies":
+        result["onboarding"] = dict(onboarding.dependencies(result), retry="finish")
     if requested:
         result["dot"] = next_for_dot(result)
     return result
+
+
+def guided(args, root, info):
+    wait = getattr(args, "wait_seconds", 0)
+    require(0 <= wait <= 300, "接入复查时长须在 0 到 300 秒之间")
+    prior, initial = active(root), queue()
+    session = onboarding.checkpoint(args, root, info["manifest_sha256"], initial, prior)
+    binding = onboarding.binding(session, initial)
+    work = session["intent"] == "work"
+    result = dict(action=args.action, manifest_sha256=info["manifest_sha256"],
+                  codex_verified=False, ready=False, queue=initial)
+
+    def check_active():
+        current = queue()
+        require(onboarding.identity(current) == binding["queue"], "制作库或原目录已变化")
+        require(active(root) == prior, "请核查原接入任务，待办轮次已变化")
+        result["queue"] = current
+
+    def report(state=None):
+        if state:
+            result["state"] = state
+        if work:
+            result["dot"] = next_for_dot(result)
+        return onboarding.explain(result, session)
+
+    if args.action == "resume" and prior != session["prior"]:
+        require(prior, "原接入任务丢失")
+        place, _ = bridge.location(root, prior)
+        require(json.loads(bridge.small(place / "pin.json")).get("binding") == binding,
+                "接入轮次已经变化，请回到原任务核对")
+    result["skill_dir"] = persist(root, info)
+    result.update(readiness(root, True))
+    check_active()
+    if not result["dependencies_ready"]:
+        return report("missing_dependencies")
+    existing = None
+    if prior and session["intent"] != "inspect":
+        old = pending(root, prior)
+        if old["state"] != "previously_verified":
+            result.update(old, existing_round=True)
+            return report()
+        place, _ = bridge.location(root, prior)
+        verified = json.loads(bridge.small(place / "verified.json"))
+        require(verified.get("id") == prior and verified.get("file_verified") is True,
+                "原回传记录异常，请核实原任务")
+        if verified.get("manifest_sha256") == info["manifest_sha256"]:
+            existing = old
+            if prior != session["prior"]:
+                result.update(old, same_version=True)
+                return report()
+
+    exe, result["cli_status"] = onboarding.channel(args.native_available, wait, check_active)
+    if not exe and not args.native_available:
+        return report("cli_unavailable")
+    result["via"] = "cli" if exe else "native"
+    if session["intent"] == "inspect":
+        return report("dependencies_ready")
+    if existing:
+        result.update(existing, same_version=True)
+        return report()
+
+    check_active()
+    issue_check(root, result, exe, work, binding)
+    return report()
+
+
+def issue_check(root, result, exe, requested, binding=None):
+    """Issue a single pinned challenge. Mark the active round before any external call."""
+    work, run_id = bridge.issue(root, SOURCE, "cli" if exe else "native",
+                                work_requested=requested, binding=binding)
+    select(root, run_id)
+    if not exe:
+        result.update(pending(root, run_id))
+        return
+    try:
+        task, report = bridge.invoke(exe, work)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if binding is None:
+            raise
+        result.update(state="check_previous_task", id=run_id,
+                      next="未确认本轮 Codex 回传。只核实原进程和回传结果，不重复派发。")
+        return
+    current = queue()
+    require(onboarding.identity(current) == onboarding.identity(result["queue"]), "核验期间制作库发生变化")
+    result["queue"] = current
+    result["receipt"] = bridge.verify(root, SOURCE, run_id, task, report["bytes"], report["sha256"], mode="cli")
+    result.update(codex_verified=True, ready=True, state="verified")
 
 
 def connect_once(args, root, info):
@@ -166,7 +268,7 @@ def connect_once(args, root, info):
                   codex_verified=False, ready=False, queue=queue())
     if args.action != "status":
         result["skill_dir"] = persist(root, info)
-    result.update(readiness(root, args.action in ("start", "setup")))
+    result.update(readiness(root, args.action in ("start", "setup", "finish")))
     prior = active(root)
     if args.action in ("status", "setup"):
         result["state"] = "dependencies_ready" if result["dependencies_ready"] else "missing_dependencies"
@@ -183,8 +285,12 @@ def connect_once(args, root, info):
                     next="请用 setup 补齐依赖，再重试原命令。保留本轮文件和任务，不重新派发。")
     if args.action == "finish":
         require(prior == args.id, "不是当前核验轮次")
+        place, _ = bridge.location(root, prior)
+        pin = json.loads(bridge.small(place / "pin.json"))
         current = queue()
         require(current.get("local_db_id") == result["queue"].get("local_db_id"), "制作库有变化")
+        if "binding" in pin:
+            require(pin["binding"]["queue"] == onboarding.identity(current), "核验期间制作库发生变化")
         result["queue"] = current
         result["receipt"] = bridge.verify(root, SOURCE, args.id, args.task_ref, args.bytes, args.sha256)
     else:
@@ -202,15 +308,8 @@ def connect_once(args, root, info):
             return dict(result, state="cli_unavailable", next="请在本人设备登录 Codex 或改用已授权的原生任务。")
         current = queue()
         require(current.get("local_db_id") == result["queue"].get("local_db_id"), "制作库有变化")
-        work, run_id = bridge.issue(root, SOURCE, "cli" if exe else "native",
-                                    work_requested=getattr(args, "work", False))
-        select(root, run_id)
-        if not exe:
-            return dict(result, **pending(root, run_id))
-        task, report = bridge.invoke(exe, work)
-        result["queue"] = queue()
-        require(result["queue"].get("local_db_id") == current.get("local_db_id"), "核验期间制作库发生变化")
-        result["receipt"] = bridge.verify(root, SOURCE, run_id, task, report["bytes"], report["sha256"], mode="cli")
+        issue_check(root, result, exe, getattr(args, "work", False))
+        return result
     result["codex_verified"] = True
     result["ready"] = True
     result["state"] = "verified"
@@ -236,7 +335,7 @@ def main():
         print(json.dumps(dict(action="status", state="not_prepared", ready=False,
                               codex_verified=False, dependencies_ready=False)))
         return 2
-    root = private(target, args.action in ("start", "setup"))
+    root = private(target, args.action in ("start", "setup", "guide"))
     if args.action == "play":
         from browser_setup import ensure_browser
         web = ensure_browser(root, install=False)
@@ -252,6 +351,8 @@ def main():
     emit(result, sys.stdout)
     if not result["dependencies_ready"]:
         return 2
+    if args.action in ("guide", "resume") and result["state"] not in ("verified", "dependencies_ready"):
+        return 3
     if args.action == "start" and not result["codex_verified"]:
         return 3
     return 0

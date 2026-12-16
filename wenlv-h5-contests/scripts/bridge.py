@@ -72,7 +72,7 @@ def expected_file(request, summary):
     return encode(dict(request_sha256=sha(encode(request)), id=request["id"], **summary))
 
 
-def issue(root, source, mode, *, work_requested=False):
+def issue(root, source, mode, *, work_requested=False, binding=None):
     """Only work/ is the Codex working directory. Keep the original challenge outside it."""
     links = private(root / "links", True)
     run_id = secrets.token_hex(16)
@@ -80,6 +80,8 @@ def issue(root, source, mode, *, work_requested=False):
     place.mkdir(mode=0o700)
     work = private(place / "work", True)
     request = dict(id=run_id, time=int(time.time()), source=manifest(source), mode=mode)
+    if binding is not None:
+        request["binding"] = binding
     if work_requested:
         # Bind this round's requested continuation to both the private pin and the receipt.
         request["purpose"] = "find_and_make_once"
@@ -135,12 +137,13 @@ def verify(root, source, run_id, task, length, digest, *, mode="native", consume
     return result
 
 
-def find_codex():
-    """Never search for auth files or borrow another account."""
+def codex_status():
+    """Only inspect trusted clients. Do not return their output, credentials or account data."""
+    state = "missing"
     candidates = [shutil.which("codex")]
     if sys.platform == "darwin":
         candidates.append("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
-    for filename in candidates:
+    for filename in dict.fromkeys(candidates):
         if not filename or not Path(filename).is_absolute() or Path(filename).parent == Path.cwd():
             continue
         try:
@@ -152,14 +155,23 @@ def find_codex():
                 continue
             if os.name == "nt" and path.suffix.lower() not in (".exe", ".com"):
                 continue
+            if state == "missing":
+                state = "unavailable"
             env = cli_env()
             login = subprocess.run([str(path), "login", "status"], stdin=subprocess.DEVNULL,
                                    env=env, capture_output=True, timeout=20)
-            if login.returncode == 0 and b"logged in using chatgpt" in (login.stdout+login.stderr).lower():
-                return str(path)
+            output = (login.stdout + login.stderr).lower()
+            if login.returncode == 0 and re.search(rb"(?m)^\s*logged in using chatgpt\b", output):
+                return str(path), "ready"
+            if b"not logged in" in output or b"logged in using" in output:
+                state = "login_required"
         except (OSError, subprocess.TimeoutExpired):
             continue
-    return None
+    return None, state
+
+
+def find_codex():
+    return codex_status()[0]
 
 
 def cli_env():

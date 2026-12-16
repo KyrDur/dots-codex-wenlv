@@ -41,6 +41,20 @@ class DiscoveryTests(unittest.TestCase):
     def test_empty_path_without_cli(self):
         with patch.object(sys, "platform", "linux"), patch.dict(os.environ, PATH=""):
             self.assertIsNone(bridge.find_codex())
+            self.assertEqual(bridge.codex_status(), (None, "missing"))
+
+    def test_trusted_client_reports_only_access_state(self):
+        executable = str(Path(sys.executable).resolve())
+        with patch.object(sys, "platform", "linux"), patch.object(shutil, "which", return_value=executable), \
+                patch.object(bridge.subprocess, "run") as run:
+            for code, output, state in ((0, b"Logged in using ChatGPT", "ready"),
+                                        (1, b"Not logged in", "login_required"),
+                                        (0, b"Logged in using an API key", "login_required"),
+                                        (1, b"Status unavailable", "unavailable")):
+                run.return_value = subprocess.CompletedProcess([], code, b"", output)
+                self.assertEqual(bridge.codex_status(), (executable if state == "ready" else None, state))
+            run.side_effect = subprocess.TimeoutExpired("codex", 20)
+            self.assertEqual(bridge.codex_status(), (None, "unavailable"))
 
     def test_mac_bundle_without_cli_on_path(self):
         checked = []

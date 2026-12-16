@@ -15,7 +15,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "wenlv-h5-contests"
 SOURCE = ROOT / NAME
-VERSION = "v1.6.0"
+VERSION = "v1.7.0"
 PREFIX = "dots-codex-wenlv-" + VERSION
 START = "新用户启动词.txt"
 EXTRAS = {
@@ -23,7 +23,7 @@ EXTRAS = {
     "tools/release.py", "tests/test_delivery.py", "tests/test_install.py",
     "tests/test_playcheck.py", "tests/test_production.py", "tests/test_replies.py",
     "tests/test_bridge.py", "tests/test_python_setup.py", "tests/test_browser_setup.py",
-    "tests/test_first_run.py", "tests/test_progress.py", "tests/test_ledger_flow.py",
+    "tests/test_first_run.py", "tests/test_onboarding.py", "tests/test_progress.py", "tests/test_ledger_flow.py",
     "tests/test_daily.py", "tests/test_archive.py", "tests/test_mail_guard.py", "tests/test_discovery.py",
 }
 PRIVATE = re.compile(

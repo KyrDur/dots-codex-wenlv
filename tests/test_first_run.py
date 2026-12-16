@@ -42,6 +42,11 @@ class FirstRun(unittest.TestCase):
                      SOURCE / "START_HERE.md", SOURCE / "SKILL.md"):
             self.assertIn(phrase, file.read_text(encoding="utf-8"))
         self.assertIn("--work", self.call("connect", "start", "--help"))
+        for flag in ("--verify", "--work", "--native-available"):
+            self.assertIn(flag, self.call("connect", "guide", "--help"))
+        self.assertIn("--ticket", self.call("connect", "resume", "--help"))
+        self.call("connect", "guide", "--work", "--verify", code=2)
+        self.call("connect", "resume", "--ticket", "invalid", "--work", code=2)
         self.assertFalse((self.home / ".wenlv-runtime").exists())
 
     def test_status_when_runtime_absent(self):
@@ -96,7 +101,7 @@ class FirstRun(unittest.TestCase):
 
     def test_current_release_has_instructions_and_no_runtime_files(self):
         names = [line.split("  ", 1)[1] for line in (self.root / "SHA256SUMS").read_text().splitlines()]
-        for required in ("START_HERE.md", "scripts/connect.py", "scripts/archive.py",
+        for required in ("START_HERE.md", "scripts/connect.py", "scripts/onboarding.py", "scripts/archive.py",
                          "scripts/mail_guard.py", "scripts/workbook.mjs", "references/mail.md"):
             self.assertIn(required, names)
         for name in names:
